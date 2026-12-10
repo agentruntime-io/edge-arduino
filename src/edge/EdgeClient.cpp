@@ -375,7 +375,8 @@ std::string EdgeClient::validate() const {
   }
   std::string doc = capabilityDocument();
   if (doc.size() > kMaxDocumentBytes) return "capability document is over 128 KB";
-  if (doc.size() + _fw.size() + 64 > kMaxFrameBytes) return "hello frame would be over 64 KB";
+  if (doc.size() + _fw.size() + 64 > kMaxFrameBytes)
+    return "hello frame would be over " + std::to_string(kMaxFrameBytes / 1024) + " KB (EDGE_MAX_FRAME_BYTES)";
   return "";
 }
 
@@ -557,7 +558,7 @@ void EdgeClient::handleText(const char* data, size_t len) {
   if (_phase != Phase::Hello && _phase != Phase::Ready) return;
   uint32_t now = _t.millis();
   if (len > kMaxFrameBytes) {
-    log("frame over 64 KB ignored");
+    log("frame over %u bytes ignored", (unsigned)kMaxFrameBytes);
     return;
   }
   JsonDocument d;

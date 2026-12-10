@@ -4,7 +4,7 @@
 // Connect a board to AgentRuntime with one outbound WebSocket: workflows and agents send it commands, its events
 // start workflows, and its state is kept. See README.md.
 //
-//   AgentRuntimeEdge edge;                    // ESP32: TLS WebSocket adapter included
+//   AgentRuntimeEdge edge;                    // ESP32, Pico W, Pico 2 W: TLS WebSocket adapter included
 //   edge.begin(EDGE_KEY);
 //   auto& relay = edge.device("relay1", "Living room switch");
 //   relay.command("set_relay", schema, "undoable", handler);
@@ -33,5 +33,27 @@ class AgentRuntimeEdge : private EdgeProtocol::Esp32TransportHolder, public Edge
  public:
   AgentRuntimeEdge() : EdgeClient(_esp32Transport) {}
   EdgeEsp32Transport& transport() { return _esp32Transport; }
+};
+
+#elif defined(ARDUINO_ARCH_RP2040)
+#include "edge/EdgePicoTransport.h"
+
+namespace EdgeProtocol {
+struct PicoTransportHolder {
+  EdgePicoTransport _picoTransport;
+};
+}  // namespace EdgeProtocol
+
+// EdgeClient with the Pico W / Pico 2 W adapter built in (Arduino-Pico core). The holder base is constructed first,
+// so the transport exists before the client stores a reference to it.
+class AgentRuntimeEdge : private EdgeProtocol::PicoTransportHolder, public EdgeClient {
+ public:
+  AgentRuntimeEdge() : EdgeClient(_picoTransport) {}
+  EdgePicoTransport& transport() { return _picoTransport; }
+  // Logs from the protocol core and from the adapter (clock source, NTP fallback).
+  void setLogger(void (*log)(const char* line)) {
+    EdgeClient::setLogger(log);
+    _picoTransport.setLogger(log);
+  }
 };
 #endif

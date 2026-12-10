@@ -6,7 +6,7 @@ enough memory can be an Edge device.
 
 | Path | For | Effort |
 |---|---|---|
-| **Use the library** | A board the library already supports (ESP32) | Add the library, write your commands and events |
+| **Use the library** | A board the library already supports (ESP32, Raspberry Pi Pico W, Pico 2 W) | Add the library, write your commands and events |
 | **Write an adapter** | An Arduino-style board the library does not support yet | Implement `EdgeTransport`; the protocol core is reused |
 | **Port the library** | Another firmware system (ESP-IDF, Zephyr, MicroPython, FreeRTOS) | Translate the protocol core; keep its behaviour identical |
 | **Build from scratch** | Any language or system | Implement the protocol in section 3 and pass the checklist in section 4 |
@@ -26,16 +26,17 @@ these paths.
 | A millisecond timer | Pings, timeouts, `ttl_ms` | No real-time clock or NTP needed |
 | Somewhere to keep the key | It must survive a restart | Flash, a config file, or compiled in for prototypes |
 
-**Clock.** With the default Arduino-ESP32 core, TLS does not check certificate dates, so the board needs no synced
-clock, and command timeouts use relative milliseconds. Production firmware may turn on date checks; then it needs NTP
-before connecting.
+**Clock.** Command timeouts use relative milliseconds. With the default Arduino-ESP32 core, TLS does not check
+certificate dates, so an ESP32 needs no synced clock; production firmware may turn on date checks, and then it needs
+NTP before connecting. BearSSL (the Arduino-Pico core's TLS) checks them, so the Pico adapter sets the clock with NTP
+before its first TLS connect (10 s cap) and falls back to the firmware's build time.
 
 ## 2. The library and its adapter boundary
 
 | Part | Files | What it does | Board-specific? |
 |---|---|---|---|
 | **Protocol core** | `src/edge/EdgeClient.h/.cpp` | Builds and checks the capability document, runs `hello`/`welcome`, answers `ping`, dispatches `command` frames to handlers, remembers the last 32 command ids per resource, enforces `ttl_ms`, sends `event` and `state` within the limits, reconnects with backoff and jitter | No (C++17, ArduinoJson 7) |
-| **Transport adapter** | `src/edge/EdgeTransport.h` (interface), `src/edge/EdgeEsp32Transport.*` | Opens the TLS WebSocket with the header, sends and receives text frames, reports connect and disconnect, gives the time in milliseconds and random numbers | Yes, one per network stack |
+| **Transport adapter** | `src/edge/EdgeTransport.h` (interface), `src/edge/EdgeEsp32Transport.*`, `src/edge/EdgePicoTransport.*` | Opens the TLS WebSocket with the header, sends and receives text frames, reports connect and disconnect, gives the time in milliseconds and random numbers | Yes, one per network stack |
 
 The interface:
 
@@ -76,6 +77,16 @@ writes `Authorization: <value>` into the handshake verbatim (`plainAuthorization
 `beginSslWithCA()` gives WiFiClientSecure the pinned roots. That library refuses incoming frames over 15 KB on ESP32
 (`WEBSOCKETS_MAX_DATA_SIZE`, fixed in its `WebSockets.h`), so on this adapter a command whose frame is over 15 KB
 drops the connection. Keep command arguments small.
+
+**Pico W / Pico 2 W adapter notes.** Same WebSocket library; on RP2040 and RP2350 it uses the Arduino-Pico core's
+BearSSL `WiFiClientSecure` with the pinned roots as trust anchors (`setTrustAnchors`). The adapter parses the roots
+once into a `BearSSL::X509List` and passes that to `beginSslWithCA()`, because the PEM overload parses a new list on
+every connect and never frees it. The TLS client keeps the core's default buffers (`setBufferSizes(16384, 512)` plus
+BearSSL overhead): 16,709 bytes in, enough for a full 16 KB TLS record, so the server need not negotiate smaller
+records; 597 bytes out, so larger frames go out as several records. arduinoWebSockets creates the TLS client and
+connects in the same call, so an adapter cannot change these sizes without patching it. Random numbers come from `rp2040.hwrand32()`. Builds for RP2040 cap frames at 16 KB
+(`EDGE_MAX_FRAME_BYTES`, see `EdgeClient.h`); the incoming limit is the WebSocket library's 15 KB, as on ESP32. The
+sketch owns Wi-Fi and must call `edge.loop()` from one core only.
 
 ## 3. The protocol (version 1)
 
@@ -157,7 +168,7 @@ most 16 KB with only local `$ref`s; no other fields; the whole document at most 
   After `close` with `revoked`, stop reconnecting until the key is changed.
 - Drop the connection and reconnect when no frame arrives for 90 s (three missed pings), when the handshake does not
   finish in 30 s, or when no `welcome` arrives within 30 s of `hello`.
-- Stay under the limits: 64 KB per frame, 10 events per second (burst 50), 1 state update per second per resource
+- Stay under the limits: 64 KB per frame (a build may cap lower, never higher), 10 events per second (burst 50), 1 state update per second per resource
   (the library sends the latest), JSON nested at most 32 deep.
 - Apply a `desired` state, then report your state; ignore one for a resource you do not have. Answer
   `welcome.recheck` ids from the same memory as repeated command ids (the last 32 per resource).

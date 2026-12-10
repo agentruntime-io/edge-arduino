@@ -4,8 +4,9 @@ Connect a board to [AgentRuntime](https://agentruntime.io). Workflows and agents
 workflows, and its last reported state is kept. The board keeps one outbound TLS WebSocket to the platform: no
 tunnel, no broker, no inbound port.
 
-**Status:** 0.1.0. Compiled for Arduino-ESP32 core 4.0.0; not yet run on physical hardware or in Wokwi. The
-protocol core passes its host tests and the ten checks of the conformance server in this repository.
+**Status:** 0.1.0. Compiled for Arduino-ESP32 core 4.0.0 (ESP32) and Arduino-Pico core 6.5.0 (Raspberry Pi Pico W,
+Pico 2 W); not yet run on physical hardware or in Wokwi. The protocol core passes its host tests and the ten checks of
+the conformance server in this repository.
 
 Documentation: [Devices overview](https://docs.agentruntime.io/devices/overview),
 [Arduino library](https://docs.agentruntime.io/devices/arduino-library),
@@ -13,10 +14,12 @@ Documentation: [Devices overview](https://docs.agentruntime.io/devices/overview)
 
 | Board | Adapter | State |
 |---|---|---|
-| ESP32 (Arduino-ESP32 core 4.0.0; other versions untested) | `EdgeEsp32Transport` (WiFiClientSecure + arduinoWebSockets) | Example compiles with core 4.0.0 (`esp32:esp32:esp32`): 1,183,380 bytes flash (90% of the default 1.25 MB app partition), 51,092 bytes static RAM; not yet run on a board |
+| ESP32 (Arduino-ESP32 core 4.0.0; other versions untested) | `EdgeEsp32Transport` (WiFiClientSecure + arduinoWebSockets) | Example compiles with core 4.0.0 (`esp32:esp32:esp32`): 1,184,416 bytes flash (90% of the default 1.25 MB app partition), 51,092 bytes static RAM; not yet run on a board |
+| Raspberry Pi Pico W (RP2040; Arduino-Pico core 6.5.0, other versions untested) | `EdgePicoTransport` (BearSSL WiFiClientSecure + arduinoWebSockets) | Compiled, not yet run on hardware. `examples/PicoWRelayButton` compiles (`rp2040:rp2040:rpipicow`): 489,904 bytes flash, 72,980 bytes static RAM |
+| Raspberry Pi Pico 2 W (RP2350, Arm; Arduino-Pico core 6.5.0) | `EdgePicoTransport` | Compiled, not yet run on hardware. `rp2040:rp2040:rpipico2w`: 473,448 bytes flash, 74,632 bytes static RAM. RISC-V mode (`arch=riscv`): compiles (523,396 bytes flash, 90,220 bytes static RAM), compile check only |
 | Anything else | Write an `EdgeTransport` ([PORTING.md](PORTING.md)) | |
 
-## Quick start (ESP32)
+## Quick start (ESP32, Pico W, Pico 2 W)
 
 1. Install the library. It is not in the Arduino Library Manager yet: download `AgentRuntimeEdge-0.1.0.zip` from the
    [GitHub release](https://github.com/agentruntime-io/edge-arduino/releases/tag/v0.1.0), then in the Arduino IDE
@@ -26,8 +29,13 @@ Documentation: [Devices overview](https://docs.agentruntime.io/devices/overview)
    (needs `library.enable_unsafe_install: true` in the arduino-cli config).
 2. In the AgentRuntime Console, open **Devices** and choose **Add endpoint**. Copy the firmware line it shows once,
    `#define EDGE_KEY "are_…"`.
-3. Open `examples/RelayButton`, paste that line over its `#define EDGE_KEY` line, set `WIFI_SSID` and `WIFI_PASS`,
-   and upload it.
+3. Open `examples/RelayButton` (ESP32) or `examples/PicoWRelayButton` (Pico W, Pico 2 W), paste that line over its
+   `#define EDGE_KEY` line, set `WIFI_SSID` and `WIFI_PASS`, and upload it.
+
+For the Pico boards, install the Arduino-Pico core first: add
+`https://github.com/earlephilhower/arduino-pico/releases/download/global/package_rp2040_index.json` to the board
+manager URLs and install **Raspberry Pi Pico/RP2040/RP2350** 6.5.0 (`arduino-cli core install rp2040:rp2040@6.5.0`),
+then choose **Raspberry Pi Pico W** or **Raspberry Pi Pico 2W**.
 
 ```cpp
 #include <WiFi.h>
@@ -74,8 +82,11 @@ returns the device's answer; a device trigger on `button_pressed` starts a workf
 - Sends state at most once a second per device (the latest wins) and again after every reconnect.
 - Reconnects after any drop with exponential backoff and jitter, 1 to 60 seconds. After the platform closes the
   connection with `revoked`, it stops until you call `setKey()` with a different key.
-- Verifies the server certificate against pinned roots (`src/edge/EdgeRootCA.h`). No NTP is needed: the default
-  Arduino-ESP32 TLS does not check certificate dates, and command expiry uses relative milliseconds.
+- Verifies the server certificate against pinned roots (`src/edge/EdgeRootCA.h`). Command expiry uses relative
+  milliseconds, so no clock is needed for it. On ESP32 no NTP is needed either: the default Arduino-ESP32 TLS does not
+  check certificate dates. On the Pico boards BearSSL does check them, so before the first TLS connect the adapter
+  starts NTP (`pool.ntp.org`, `time.nist.gov`) and waits up to 10 s without blocking `loop()`; if no answer comes it
+  sets the clock to the firmware's build time and logs that.
 
 Make physical commands idempotent (set on or off, never toggle): if the connection drops after a command is sent,
 the platform cannot know whether it ran, and a retry must be harmless.
@@ -96,7 +107,14 @@ the platform cannot know whether it ran, and a retry must be harmless.
 | `edge.ready()`, `edge.stopped()`, `edge.accepted(resource, command)`, `edge.pending(…)` | Connection and approval state |
 | `edge.onStatus(cb)`, `edge.setLogger(fn)`, `edge.lastError()` | Diagnostics |
 | `edge.setKey(key)`, `edge.setFirmwareVersion(fw)`, `edge.end()` | |
-| `edge.transport().useTls(false)`, `edge.transport().setCACert(pem)` | ESP32 adapter options (plain `ws://` only for the local test server) |
+| `edge.transport().useTls(false)`, `edge.transport().setCACert(pem)` | Adapter options, ESP32 and Pico (plain `ws://` only for the local test server) |
+| `edge.transport().setNtpServers(a, b)`, `setNtpTimeoutMs(ms)`, `clockSource()` | Pico adapter: clock before TLS (`clockSourceName()` gives `ntp`, `build_time`, `already_set`) |
+
+**Frame size.** The protocol allows frames up to 64 KB. Builds for RP2040 (Pico W, Pico 2 W) cap frames at 16 KB to
+save RAM, so a capability document too large for one 16 KB `hello` stops at the first `loop()` with
+`InvalidCapabilities` and `lastError()` "hello frame would be over 16 KB" instead of running out of memory. Change the
+cap with `-DEDGE_MAX_FRAME_BYTES=<bytes>` (at most 65536). On both board families the WebSocket library drops the
+connection on any incoming frame over 15 KB, so keep command arguments small.
 
 New or changed commands after the first connection wait for an admin's approval in the Console; until then
 `edge.pending("relay1", "set_relay")` is true and the platform does not send that command.
@@ -128,7 +146,10 @@ host build of this library: `scripts/run-conformance.sh`.
 ```sh
 scripts/run-host-tests.sh       # protocol core on the desktop with a fake transport (C++17 compiler)
 scripts/run-conformance.sh      # the core over real sockets against the conformance server (needs Go)
+scripts/compile-boards.sh       # compile the examples for ESP32, Pico W, Pico 2 W (Arm and RISC-V) with arduino-cli
 ```
+
+The host tests run twice: with the default 64 KB frame cap and with the 16 KB cap of the RP2040 build.
 
 ## Porting
 

@@ -557,11 +557,13 @@ TEST(event_burst_50_then_10_per_second) {
   CHECK_EQ(ok, 300);
 }
 
-TEST(frames_over_64kb_are_refused) {
+TEST(frames_over_the_cap_are_refused) {
+  // The cap is 64 KB, or EDGE_MAX_FRAME_BYTES (16 KB on RP2040); the host tests run with both.
+  const size_t half = EdgeProtocol::kMaxFrameBytes / 2 + 500;  // one JSON string holds at most 65535 characters
   Rig r;
   r.up();
   r.t.sent.clear();
-  std::string big(36000, 'x');  // one JSON string holds at most 65535 characters
+  std::string big(half, 'x');
   JsonDocument p;
   p["a"] = big;
   p["b"] = big;
@@ -569,13 +571,36 @@ TEST(frames_over_64kb_are_refused) {
   CHECK_EQ(std::string(r.c.lastError()), std::string("too_large"));
   CHECK(!r.relay->report(p.as<JsonVariantConst>()));
   CHECK(r.t.sent.empty());
-  // Inbound frames over 64 KB are ignored.
+  // Just under the cap is sent.
+  JsonDocument small;
+  small["a"] = std::string(EdgeProtocol::kMaxFrameBytes - 200, 'x');
+  CHECK(r.relay->emit("button_pressed", small.as<JsonVariantConst>(), "fits"));
+  r.t.sent.clear();
+  // Inbound frames over the cap are ignored.
   std::string cmd = R"({"v":1,"type":"command","id":"big","resource":"relay1","command":"set_relay","args":{"on":true,"p1":")" +
-                    std::string(36000, 'y') + R"(","p2":")" + std::string(36000, 'y') + "\"}}";
+                    std::string(half, 'y') + R"(","p2":")" + std::string(half, 'y') + "\"}}";
   r.t.recv(cmd);
   r.c.loop();
   CHECK(r.t.sent.empty());
   CHECK_EQ(r.runs, 0);
+}
+
+TEST(hello_over_the_frame_cap_does_not_connect) {
+  FakeTransport t;
+  EdgeClient c(t);
+  c.begin("are_x");
+  auto ok = [](JsonObject, JsonObject) { return true; };
+  // Schemas of about 12 KB each (under the 16 KB schema limit) until the hello is over the cap.
+  std::string desc(12 * 1024, 'd');
+  std::string schema = R"({"type":"object","description":")" + desc + "\"}";
+  auto& d = c.device("big");
+  for (size_t i = 0; i * 12 * 1024 < EdgeProtocol::kMaxFrameBytes + 1024 && i < 32; ++i)
+    d.command(("c" + std::to_string(i)).c_str(), schema.c_str(), "final", ok);
+  c.loop();
+  CHECK_EQ(t.connectCalls, 0);
+  CHECK(c.stopped());
+  std::string want = "hello frame would be over " + std::to_string(EdgeProtocol::kMaxFrameBytes / 1024) + " KB";
+  CHECK(std::string(c.lastError()).find(want) == 0);
 }
 
 TEST(json_nesting_limit_is_32) {
