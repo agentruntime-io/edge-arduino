@@ -16,11 +16,26 @@
 
 #include "EdgeTransport.h"
 
+// Largest frame this build sends or accepts. The protocol allows 64 KB; boards with little RAM build with a lower cap
+// so that an oversized hello fails before connecting (InvalidCapabilities) instead of running out of memory. Default
+// 16 KB on RP2040 (Pico W, Pico 2 W), 64 KB elsewhere. Override with -DEDGE_MAX_FRAME_BYTES=<bytes>.
+#ifndef EDGE_MAX_FRAME_BYTES
+#if defined(ARDUINO_ARCH_RP2040)
+#define EDGE_MAX_FRAME_BYTES (16 * 1024)
+#else
+#define EDGE_MAX_FRAME_BYTES (64 * 1024)
+#endif
+#endif
+static_assert(EDGE_MAX_FRAME_BYTES >= 1024 && EDGE_MAX_FRAME_BYTES <= 64 * 1024,
+              "EDGE_MAX_FRAME_BYTES must be between 1 KB and the protocol's 64 KB");
+
 namespace EdgeProtocol {
 
-// Protocol constants. Ports of this library must keep these values.
+// Protocol constants. Ports of this library must keep these values (kMaxFrameBytes may only be lowered, see
+// EDGE_MAX_FRAME_BYTES).
 static const int kProtocolVersion = 1;
-static const size_t kMaxFrameBytes = 64 * 1024;          // per frame, both directions
+static const size_t kProtocolMaxFrameBytes = 64 * 1024;  // per frame, both directions (protocol limit)
+static const size_t kMaxFrameBytes = EDGE_MAX_FRAME_BYTES;  // this build's cap, <= kProtocolMaxFrameBytes
 static const size_t kMaxDocumentBytes = 128 * 1024;      // capability document
 static const size_t kMaxSchemaBytes = 16 * 1024;         // each JSON schema
 static const size_t kMaxResources = 32;
@@ -89,13 +104,13 @@ class EdgeResource {
 
   // Send an event. `key` must be unique per event; nullptr makes one (boot id + counter). Returns false when the
   // event was not sent: not connected, resource not accepted, event not declared, over the rate limit (10/s, burst
-  // 50) or over 64 KB. EdgeClient::lastError() says which.
+  // 50) or over the frame cap (64 KB; 16 KB on RP2040). EdgeClient::lastError() says which.
   bool emit(const char* event, JsonVariantConst payload, const char* key = nullptr);
   bool emit(const char* event) { return emit(event, JsonVariantConst(), nullptr); }
   bool emitJson(const char* event, const char* payloadJson, const char* key = nullptr);
 
   // Report the current state. The latest state is kept and sent at most once a second, and again after every
-  // reconnect. Returns false when the state is not a JSON object or is over 64 KB.
+  // reconnect. Returns false when the state is not a JSON object or is over the frame cap.
   bool report(JsonVariantConst state);
   bool reportJson(const char* stateJson);
 
