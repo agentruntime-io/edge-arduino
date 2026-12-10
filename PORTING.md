@@ -1,0 +1,210 @@
+# Porting AgentRuntime Edge: adapters, ports and clients from scratch
+
+The CPU type does not matter. A device connects with an outbound WebSocket over TLS and speaks small JSON messages.
+Any device with a network connection, a TLS client, a WebSocket client that can send an `Authorization` header, and
+enough memory can be an Edge device.
+
+| Path | For | Effort |
+|---|---|---|
+| **Use the library** | A board the library already supports (ESP32) | Add the library, write your commands and events |
+| **Write an adapter** | An Arduino-style board the library does not support yet | Implement `EdgeTransport`; the protocol core is reused |
+| **Port the library** | Another firmware system (ESP-IDF, Zephyr, MicroPython, FreeRTOS) | Translate the protocol core; keep its behaviour identical |
+| **Build from scratch** | Any language or system | Implement the protocol in section 3 and pass the checklist in section 4 |
+
+Devices with no network of their own (Zigbee, Bluetooth, LoRa, serial) connect through a gateway that uses one of
+these paths.
+
+## 1. What a device needs
+
+| Requirement | Why | Notes |
+|---|---|---|
+| Network | Outbound connection | Wi-Fi, Ethernet or cellular; outbound port 443 only, no inbound ports |
+| TLS 1.2 or newer client | The connection is `wss://` | `router.agentruntime.io` chains to Amazon Root CA 1 (also cross-signed by Starfield Services Root CA G2); both are in `src/edge/EdgeRootCA.h` |
+| WebSocket client that can set a request header | The key goes in `Authorization: Bearer …`, never in the URL | Check this first when choosing a WebSocket library |
+| JSON encode and decode | Every message is JSON | Messages are at most 64 KB; most are under 1 KB. Nesting up to 32 levels |
+| Free RAM | TLS and buffers | Roughly 40 KB or more for TLS on small chips (estimate; measure per board) |
+| A millisecond timer | Pings, timeouts, `ttl_ms` | No real-time clock or NTP needed |
+| Somewhere to keep the key | It must survive a restart | Flash, a config file, or compiled in for prototypes |
+
+**Clock.** With the default Arduino-ESP32 core, TLS does not check certificate dates, so the board needs no synced
+clock, and command timeouts use relative milliseconds. Production firmware may turn on date checks; then it needs NTP
+before connecting.
+
+## 2. The library and its adapter boundary
+
+| Part | Files | What it does | Board-specific? |
+|---|---|---|---|
+| **Protocol core** | `src/edge/EdgeClient.h/.cpp` | Builds and checks the capability document, runs `hello`/`welcome`, answers `ping`, dispatches `command` frames to handlers, remembers the last 32 command ids per resource, enforces `ttl_ms`, sends `event` and `state` within the limits, reconnects with backoff and jitter | No (C++17, ArduinoJson 7) |
+| **Transport adapter** | `src/edge/EdgeTransport.h` (interface), `src/edge/EdgeEsp32Transport.*` | Opens the TLS WebSocket with the header, sends and receives text frames, reports connect and disconnect, gives the time in milliseconds and random numbers | Yes, one per network stack |
+
+The interface:
+
+```cpp
+class EdgeTransport {
+ public:
+  typedef void (*TextHandler)(void* ctx, const char* data, size_t len);
+  typedef void (*DisconnectHandler)(void* ctx, int httpStatus);  // 401, 503, … or 0
+
+  virtual bool connect(const char* host, uint16_t port, const char* path,
+                       const char* authorizationHeader) = 0;     // may finish later
+  virtual bool connected() = 0;                                  // handshake done
+  virtual bool sendText(const char* data, size_t len) = 0;
+  virtual void poll() = 0;                                       // call often; delivers frames
+  virtual void onText(TextHandler cb, void* ctx) = 0;
+  virtual void onDisconnect(DisconnectHandler cb, void* ctx) = 0;
+  virtual void close() = 0;                                      // must not call the disconnect handler
+  virtual uint32_t millis() = 0;
+  virtual uint32_t random32();                                   // override with a hardware generator
+};
+```
+
+Rules for adapters:
+- `authorizationHeader` is the whole header value (`Bearer are_…`): send it as `Authorization: <value>` without
+  adding a prefix. Many WebSocket libraries only offer Basic auth; check that yours can send a raw value or an extra
+  header.
+- Report a refused handshake through the disconnect handler with its HTTP status (401 wrong or revoked key, 503 the
+  platform could not check it), so the core can report it. Use 0 when there is no status.
+- Deliver whole text frames (reassemble fragments). Binary frames are not used.
+- Do not reconnect on your own: the core decides when to try again.
+
+**To write an adapter:** implement the interface on the board's network stack and WebSocket client, run the
+conformance server (section 4) against it, and open a pull request with the board added to the table in the README
+and the checklist results attached.
+
+**ESP32 adapter notes.** It uses Links2004 arduinoWebSockets 2.x: `WebSocketsClient::setAuthorization(const char*)`
+writes `Authorization: <value>` into the handshake verbatim (`plainAuthorization` in `WebSocketsClient.cpp`), and
+`beginSslWithCA()` gives WiFiClientSecure the pinned roots. That library refuses incoming frames over 15 KB on ESP32
+(`WEBSOCKETS_MAX_DATA_SIZE`, fixed in its `WebSockets.h`), so on this adapter a command whose frame is over 15 KB
+drops the connection. Keep command arguments small.
+
+## 3. The protocol (version 1)
+
+Implement it exactly; the server does not adapt to clients. When porting the library, keep the protocol core's
+behaviour identical: the same backoff, dedup window, timeouts, limits and message shapes. Port the core first, then
+the transport.
+
+**Connect.** `GET wss://router.agentruntime.io/v1/edge/connect` with `Authorization: Bearer <key>`. Never put the key
+in the URL. A 401 means the key is wrong or revoked, a 503 that the platform could not check it; back off and retry
+on both.
+
+**Messages.** Text frames, each a JSON object with `"v":1`, a `type` and, where needed, an `id`. Ignore frames with
+another `v` and frame types you do not know.
+
+| Step | You send | You receive |
+|---|---|---|
+| After connecting | `{"v":1,"type":"hello","fw":"<firmware version>","capabilities":{…}}` | `{"v":1,"type":"welcome","endpoint_id":"ep_…","accepted":{…},"pending":{…}}` |
+| Every 30 s | `{"v":1,"type":"pong"}` (echo the ping's `id` if it has one) | `{"v":1,"type":"ping"}` |
+| A command arrives | `{"v":1,"type":"ack","id":"<command id>","status":"done","result":{…}}` or `…"status":"failed","error":"<code or message>"}` | `{"v":1,"type":"command","id":"…","resource":"relay1","command":"set_relay","args":{…},"ttl_ms":10000}` |
+| Something happened | `{"v":1,"type":"event","resource":"relay1","event":"button_pressed","key":"<unique>","payload":{…}}` | |
+| State changed | `{"v":1,"type":"state","resource":"relay1","state":{…}}` | |
+| A desired state is set (after every `welcome` and on every change) | apply it, then `{"v":1,"type":"state",…}` | `{"v":1,"type":"desired","resource":"relay1","state":{"relay":true}}` |
+| Outcomes the platform did not learn | the stored `ack` for each `id` you still remember | `welcome.recheck`: `["cmd_…", …]` |
+| A message was refused | | `{"v":1,"type":"error","code":"…","message":"…"}` |
+| The server closes you | | `{"v":1,"type":"close","reason":"revoked"}` (or `rotated`, `replaced`, `server_shutdown`) |
+
+`welcome.accepted` and `welcome.pending` map each resource key to the command names that are usable or waiting for
+an admin's approval, for example `"accepted":{"relay1":["set_relay"]}`. A resource listed in `accepted` may send
+events and state. The platform may send another `welcome` later (after an approval); replace the sets when it does.
+
+`desired` names only the keys the platform wants set (a workflow, an agent or the Console set them; they passed the
+resource's `state_schema`). Apply them, then report the state; the platform shows the device in sync when the
+reported state equals the desired state on those keys. The same desired state arrives again after every reconnect,
+so applying it must be idempotent. `welcome.recheck` lists command ids whose answer the platform never received (the
+connection dropped after sending them): answer each one you still remember with the same `ack` you stored, without
+running it again; send nothing for the others (their outcome stays `unknown`).
+
+**Capability document** (in `hello`), as the platform validates it:
+
+```json
+{
+  "resources": [
+    {
+      "key": "relay1",
+      "resource_type": "device",
+      "name": "Living room switch",
+      "commands": {
+        "set_relay": {
+          "description": "Turn the relay on or off",
+          "class": "undoable",
+          "input_schema": { "type": "object", "properties": { "on": { "type": "boolean" } }, "required": ["on"] }
+        }
+      },
+      "events": { "button_pressed": { "payload_schema": { "type": "object" } } },
+      "state_schema": { "type": "object", "properties": { "relay": { "type": "boolean" } } }
+    }
+  ]
+}
+```
+
+Names match `^[a-z][a-z0-9_]{0,62}$`; at most 32 resources, and 32 commands and 32 events per resource; `class` is
+`read_only`, `undoable` or `final` (missing means `final`); each schema is a JSON Schema (draft 2020-12) object of at
+most 16 KB with only local `$ref`s; no other fields; the whole document at most 128 KB (and the `hello` frame at most
+64 KB).
+
+**Rules your client must follow**
+
+- Only send events and state for resources the last `welcome` accepted, and only events your document declares.
+- Answer a repeated command `id` with the answer you gave the first time; do not run it again. The library remembers
+  the last 32 ids per resource, including refusals.
+- A command whose `ttl_ms` has passed by the time you would run it (elapsed since you received it ≥ `ttl_ms`, so
+  `ttl_ms: 0` is always expired) is answered `failed` with error `expired` and not run.
+- Give every event a unique `key` (the library uses a random boot id plus a counter); the platform drops duplicates
+  by key.
+- Reconnect after any disconnect with exponential backoff and jitter. After n consecutive failed connections
+  (n = 0 after a `welcome`), wait a random time in [cap/2, cap] with cap = min(60 s, 2^(n+1) s): 1–2 s, 2–4 s, 4–8 s,
+  8–16 s, 16–32 s, then 30–60 s. Never in a tight loop.
+- After `close` with `rotated` or `replaced`, wait at least 30 s (the key is dead, or another connection holds it).
+  After `close` with `revoked`, stop reconnecting until the key is changed.
+- Drop the connection and reconnect when no frame arrives for 90 s (three missed pings), when the handshake does not
+  finish in 30 s, or when no `welcome` arrives within 30 s of `hello`.
+- Stay under the limits: 64 KB per frame, 10 events per second (burst 50), 1 state update per second per resource
+  (the library sends the latest), JSON nested at most 32 deep.
+- Apply a `desired` state, then report your state; ignore one for a resource you do not have. Answer
+  `welcome.recheck` ids from the same memory as repeated command ids (the last 32 per resource).
+- Make physical commands idempotent where you can (set on or off, not toggle), because a dropped connection can
+  leave a command's outcome unknown.
+
+Error codes the library puts in `ack.error`: `expired`, `unknown_resource`, `unknown_command`, `invalid_args` (args
+not an object), `busy` (more than 16 commands waiting), `result_too_large`, `failed` (handler returned false without
+a message), or the handler's own message.
+
+## 4. Conformance checklist
+
+A client is compatible when it passes all of these against the conformance server:
+
+1. Connects with the key in the header and is refused with a bad key, without a fast retry loop.
+2. Sends `hello` with a capability document that passes the platform's validation.
+3. Answers `ping` within 10 seconds, every time, for an hour.
+4. Runs a command and answers `ack` within its `ttl_ms`; answers a repeated `id` without running it again; refuses an
+   expired command.
+5. Sends an event with a unique key; a resent event with the same key starts no second workflow.
+6. Sends state that passes its `state_schema`.
+7. Reconnects with backoff and jitter after the server drops it, and stops after `close` `revoked`.
+8. Stays within every limit under a burst test.
+9. Applies a `desired` state and reports a state carrying it within 10 seconds (skipped when no resource declares a
+   state schema with properties).
+10. After a reconnect, answers a `welcome.recheck` id it remembers with its first `ack`, and leaves an id it never saw
+    unanswered.
+
+**Running it.** `cd conformance && go run .` (add `-quick` for a short desk run, `-addr 0.0.0.0:8787` to reach it
+from a board). It prints the URL and test key, then:
+
+- refuses the first two connection attempts with 401 and measures the retry gaps (check 1);
+- validates `hello` with the platform's rules and answers `welcome` accepting every resource (check 2);
+- pings every 30 s for the soak, an hour by default (check 3);
+- sends the first declared command with arguments built from its schema (`-command`, `-args` to choose), repeats its
+  id, then sends one with `ttl_ms: 0` (check 4);
+- waits for an event, a state report and a burst of at least 50 events in one second, checking keys, schemas and
+  limits on every frame (checks 5, 6, 8);
+- drops the connection, refuses two attempts with 503, measures the gaps and looks for jitter, accepts, then sends
+  `close` `revoked` and watches that the client stays away (check 7).
+
+What it cannot see: whether a repeated command really did not run again on the device (it checks that the answer is
+the same), and whether the platform would start a second workflow for a duplicate key (it reports duplicates it
+dropped).
+
+## 5. Where builders get help
+
+- This repository: examples, adapters, this guide, issues.
+- New adapters and ports are welcome as pull requests, with the board added to the README and the conformance
+  results attached.

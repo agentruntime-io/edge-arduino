@@ -1,0 +1,764 @@
+// Host tests of the protocol core, one group per rule of the conformance checklist (PORTING.md section 6).
+// Build and run: scripts/run-host-tests.sh
+#include <stdio.h>
+#include <string.h>
+
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "FakeTransport.h"
+#include "edge/EdgeClient.h"
+
+static int g_failed = 0, g_checks = 0;
+static const char* g_test = "";
+
+#define CHECK(cond)                                                                 \
+  do {                                                                              \
+    ++g_checks;                                                                     \
+    if (!(cond)) {                                                                  \
+      ++g_failed;                                                                   \
+      printf("  FAIL %s (%s:%d): %s\n", g_test, __FILE__, __LINE__, #cond);         \
+    }                                                                               \
+  } while (0)
+#define CHECK_EQ(a, b)                                                                                           \
+  do {                                                                                                           \
+    ++g_checks;                                                                                                  \
+    auto _a = (a);                                                                                               \
+    auto _b = (b);                                                                                               \
+    if (!(_a == _b)) {                                                                                           \
+      ++g_failed;                                                                                                \
+      printf("  FAIL %s (%s:%d): %s == %s\n    got: %s\n    want: %s\n", g_test, __FILE__, __LINE__, #a, #b, \
+             toStr(_a).c_str(), toStr(_b).c_str());                                                              \
+    }                                                                                                            \
+  } while (0)
+
+inline std::string toStr(const std::string& s) { return s; }
+inline std::string toStr(const char* s) { return s ? s : "(null)"; }
+inline std::string toStr(long long v) { return std::to_string(v); }
+inline std::string toStr(int v) { return std::to_string(v); }
+inline std::string toStr(unsigned v) { return std::to_string(v); }
+inline std::string toStr(unsigned long v) { return std::to_string(v); }
+inline std::string toStr(unsigned long long v) { return std::to_string(v); }
+inline std::string toStr(bool v) { return v ? "true" : "false"; }
+
+struct Test {
+  const char* name;
+  std::function<void()> fn;
+};
+static std::vector<Test>& tests() {
+  static std::vector<Test> t;
+  return t;
+}
+struct Reg {
+  Reg(const char* n, std::function<void()> f) { tests().push_back({n, f}); }
+};
+#define TEST(name)                       \
+  static void name();                    \
+  static Reg reg_##name(#name, &name);   \
+  static void name()
+
+static JsonDocument parse(const std::string& s) {
+  JsonDocument d;
+  deserializeJson(d, s, DeserializationOption::NestingLimit(40));
+  return d;
+}
+
+static const char* kRelaySchema =
+    R"({"type":"object","properties":{"on":{"type":"boolean"}},"required":["on"],"additionalProperties":false})";
+static const char* kStateSchema = R"({"type":"object","properties":{"relay":{"type":"boolean"}}})";
+
+// The demo device: relay1 with set_relay, button_pressed and state {relay}.
+struct Rig {
+  FakeTransport t;
+  EdgeClient c{t};
+  EdgeResource* relay = nullptr;
+  int runs = 0;
+  bool relayOn = false;
+  std::vector<std::string> statuses;
+  uint32_t handlerCost = 0;  // ms the handler "takes"
+
+  explicit Rig(bool declare = true) {
+    c.onStatus([this](EdgeStatus s, const char* d) { statuses.push_back(std::string(edgeStatusName(s)) + ":" + d); });
+    c.setFirmwareVersion("test-1.0");
+    c.begin("are_ep_test_secret");
+    if (!declare) return;
+    relay = &c.device("relay1", "Living room switch");
+    relay->command("set_relay", kRelaySchema, "undoable", [this](JsonObject args, JsonObject result) {
+      ++runs;
+      t.now += handlerCost;
+      if (!args["on"].is<bool>()) {
+        result["error"] = "on must be a boolean";
+        return false;
+      }
+      relayOn = args["on"].as<bool>();
+      result["relay"] = relayOn;
+      return true;
+    });
+    relay->event("button_pressed");
+    relay->state(kStateSchema);
+  }
+  // Connect, open, receive welcome accepting relay1.
+  void up(const char* accepted = R"({"relay1":["set_relay"]})") {
+    c.loop();  // attempt
+    t.open();
+    c.loop();  // hello
+    t.recv(std::string(R"({"v":1,"type":"welcome","endpoint_id":"ep_test","accepted":)") + accepted +
+           R"(,"pending":{}})");
+    c.loop();
+  }
+  void advance(uint32_t ms, uint32_t step = 100) {
+    for (uint32_t done = 0; done < ms; done += step) {
+      t.now += step;
+      c.loop();
+    }
+  }
+  std::string command(const char* id, const char* args, const char* extra = "") {
+    t.sent.clear();
+    t.recv(std::string(R"({"v":1,"type":"command","id":")") + id +
+           R"(","resource":"relay1","command":"set_relay","args":)" + args + extra + "}");
+    c.loop();
+    return t.last();
+  }
+  size_t count(const char* type) {
+    size_t n = 0;
+    for (auto& s : t.sent)
+      if (parse(s)["type"] == type) ++n;
+    return n;
+  }
+};
+
+// ---- 1. Connects with the key in the header; refused key backs off --------------------------------------------
+
+TEST(connect_sends_bearer_key_in_header) {
+  Rig r;
+  r.c.loop();
+  CHECK_EQ(r.t.connectCalls, 1);
+  CHECK_EQ(r.t.auth, std::string("Bearer are_ep_test_secret"));
+  CHECK_EQ(r.t.host, std::string("router.agentruntime.io"));
+  CHECK_EQ(r.t.port, 443);
+  CHECK_EQ(r.t.path, std::string("/v1/edge/connect"));
+  CHECK(r.t.path.find("are_") == std::string::npos);
+}
+
+TEST(refused_key_backs_off_not_fast_retry) {
+  Rig r;
+  r.t.rnd = 0;  // lowest jitter
+  r.c.loop();
+  r.t.refuse(401);
+  CHECK(r.statuses.back() == "unauthorized:401");
+  r.advance(999, 1);
+  CHECK_EQ(r.t.connectCalls, 1);  // nothing before 1 s
+  r.advance(2, 1);
+  CHECK_EQ(r.t.connectCalls, 2);
+  r.t.refuse(401);
+  r.advance(1999, 1);
+  CHECK_EQ(r.t.connectCalls, 2);  // second wait is at least 2 s
+  r.advance(2, 1);
+  CHECK_EQ(r.t.connectCalls, 3);
+  r.t.refuse(503);
+  CHECK(r.statuses.back() == "unavailable:503");
+  CHECK(r.c.retryDelayMs() >= 4000 && r.c.retryDelayMs() <= 8000);
+}
+
+// ---- 2. hello with a valid capability document -----------------------------------------------------------------
+
+TEST(capability_document_shape) {
+  Rig r;
+  CHECK_EQ(r.c.capabilityDocument(),
+           std::string(
+               R"({"resources":[{"key":"relay1","resource_type":"device","name":"Living room switch","commands":{"set_relay":{"class":"undoable","input_schema":{"type":"object","properties":{"on":{"type":"boolean"}},"required":["on"],"additionalProperties":false}}},"events":{"button_pressed":{"payload_schema":{"type":"object"}}},"state_schema":{"type":"object","properties":{"relay":{"type":"boolean"}}}}]})"));
+  CHECK_EQ(r.c.validate(), std::string(""));
+}
+
+TEST(hello_is_first_frame_with_fw_and_capabilities) {
+  Rig r;
+  r.c.loop();
+  r.t.open();
+  r.c.loop();
+  CHECK_EQ(r.t.sent.size(), (size_t)1);
+  JsonDocument h = parse(r.t.sent[0]);
+  CHECK_EQ(h["v"].as<int>(), 1);
+  CHECK_EQ(std::string(h["type"].as<const char*>()), std::string("hello"));
+  CHECK_EQ(std::string(h["fw"].as<const char*>()), std::string("test-1.0"));
+  std::string caps;
+  serializeJson(h["capabilities"], caps);
+  CHECK_EQ(caps, r.c.capabilityDocument());
+  CHECK(!r.c.ready());
+}
+
+TEST(invalid_declarations_do_not_connect) {
+  struct Case {
+    const char* what;
+    std::function<void(EdgeClient&)> declare;
+  };
+  auto ok = [](JsonObject, JsonObject) { return true; };
+  std::vector<Case> cases = {
+      {"bad resource key", [&](EdgeClient& c) { c.device("Relay1"); }},
+      {"bad command name", [&](EdgeClient& c) { c.device("r").command("Set-Relay", "{}", "final", ok); }},
+      {"bad class", [&](EdgeClient& c) { c.device("r").command("x", "{}", "maybe", ok); }},
+      {"no handler", [&](EdgeClient& c) { c.device("r").command("x", "{}", "final", nullptr); }},
+      {"schema not object", [&](EdgeClient& c) { c.device("r").command("x", "[1]", "final", ok); }},
+      {"schema not JSON", [&](EdgeClient& c) { c.device("r").command("x", "{", "final", ok); }},
+      {"remote $ref", [&](EdgeClient& c) { c.device("r").state(R"({"$ref":"https://x/y.json"})"); }},
+      {"wrong $schema", [&](EdgeClient& c) { c.device("r").event("e", R"({"$schema":"http://json-schema.org/draft-07/schema#"})"); }},
+      {"duplicate command", [&](EdgeClient& c) { c.device("r").command("x", "{}", "final", ok).command("x", "{}", "final", ok); }},
+      {"33 commands", [&](EdgeClient& c) {
+         auto& d = c.device("r");
+         for (int i = 0; i < 33; ++i) d.command(("c" + std::to_string(i)).c_str(), "{}", "final", ok);
+       }},
+      {"33 resources", [&](EdgeClient& c) {
+         for (int i = 0; i < 33; ++i) c.device(("r" + std::to_string(i)).c_str());
+       }},
+  };
+  for (auto& k : cases) {
+    FakeTransport t;
+    EdgeClient c(t);
+    c.begin("are_x");
+    k.declare(c);
+    c.loop();
+    if (t.connectCalls != 0 || std::string(c.lastError()).empty() || !c.stopped())
+      printf("    case: %s -> %s\n", k.what, c.lastError());
+    CHECK_EQ(t.connectCalls, 0);
+    CHECK(c.stopped());
+  }
+  // A missing class means final, the strictest.
+  FakeTransport t;
+  EdgeClient c(t);
+  c.device("r").command("x", nullptr, nullptr, ok);
+  CHECK(c.capabilityDocument().find(R"("class":"final")") != std::string::npos);
+  CHECK_EQ(c.validate(), std::string(""));
+}
+
+// ---- 3. ping / pong ------------------------------------------------------------------------------------------
+
+TEST(ping_answered_with_pong) {
+  Rig r;
+  r.up();
+  r.t.sent.clear();
+  r.t.recv(R"({"v":1,"type":"ping"})");
+  CHECK_EQ(r.t.last(), std::string(R"({"v":1,"type":"pong"})"));
+  r.t.recv(R"({"v":1,"type":"ping","id":"p7"})");
+  CHECK_EQ(r.t.last(), std::string(R"({"v":1,"type":"pong","id":"p7"})"));
+  r.t.recv(R"({"v":2,"type":"ping"})");  // unknown version: ignored
+  CHECK_EQ(r.t.sent.size(), (size_t)2);
+}
+
+TEST(pings_keep_the_connection_and_silence_drops_it) {
+  Rig r;
+  r.up();
+  for (int i = 0; i < 120; ++i) {  // an hour of pings every 30 s
+    r.advance(30000, 1000);
+    r.t.recv(R"({"v":1,"type":"ping"})");
+  }
+  CHECK_EQ(r.t.connectCalls, 1);
+  CHECK(r.c.ready());
+  r.advance(91000, 1000);  // no frame for 90 s: dead connection
+  CHECK(!r.c.ready());
+  CHECK(r.t.connectCalls == 2 || r.c.retryDelayMs() <= 2000);
+}
+
+// ---- 4. Commands: ack, dedup, ttl ----------------------------------------------------------------------------
+
+TEST(command_runs_and_acks_done_with_result) {
+  Rig r;
+  r.up();
+  std::string a = r.command("cmd_1", R"({"on":true})", R"(,"ttl_ms":10000)");
+  CHECK_EQ(a, std::string(R"({"v":1,"type":"ack","id":"cmd_1","status":"done","result":{"relay":true}})"));
+  CHECK_EQ(r.runs, 1);
+  CHECK(r.relayOn);
+}
+
+TEST(command_failure_acks_failed_with_error) {
+  Rig r;
+  r.up();
+  std::string a = r.command("cmd_2", R"({"on":"yes"})");
+  CHECK_EQ(a, std::string(R"({"v":1,"type":"ack","id":"cmd_2","status":"failed","error":"on must be a boolean"})"));
+}
+
+TEST(repeated_id_replays_answer_without_running) {
+  Rig r;
+  r.up();
+  std::string first = r.command("cmd_dup", R"({"on":true})");
+  std::string again = r.command("cmd_dup", R"({"on":false})");  // same id, even with other args
+  CHECK_EQ(again, first);
+  CHECK_EQ(r.runs, 1);
+  CHECK(r.relayOn);
+}
+
+TEST(dedup_window_is_32_ids_per_resource) {
+  Rig r;
+  r.up();
+  r.command("a0", R"({"on":true})");
+  for (int i = 1; i <= 31; ++i) r.command(("a" + std::to_string(i)).c_str(), R"({"on":true})");
+  CHECK_EQ(r.runs, 32);
+  r.command("a0", R"({"on":true})");  // still inside the window
+  CHECK_EQ(r.runs, 32);
+  r.command("a32", R"({"on":true})");  // pushes a0 out
+  r.command("a0", R"({"on":true})");
+  CHECK_EQ(r.runs, 34);
+  // The window survives a reconnect.
+  r.t.drop();
+  r.advance(3000);
+  r.t.open();
+  r.c.loop();
+  r.t.recv(R"({"v":1,"type":"welcome","endpoint_id":"ep_test","accepted":{"relay1":["set_relay"]}})");
+  r.command("a32", R"({"on":true})");
+  CHECK_EQ(r.runs, 34);
+}
+
+TEST(expired_command_is_refused_and_not_run) {
+  Rig r;
+  r.up();
+  std::string a = r.command("cmd_exp", R"({"on":true})", R"(,"ttl_ms":0)");
+  CHECK_EQ(a, std::string(R"({"v":1,"type":"ack","id":"cmd_exp","status":"failed","error":"expired"})"));
+  CHECK_EQ(r.runs, 0);
+  // The answer is remembered like any other.
+  CHECK_EQ(r.command("cmd_exp", R"({"on":true})", R"(,"ttl_ms":10000)"), a);
+  CHECK_EQ(r.runs, 0);
+}
+
+TEST(queued_command_expires_while_waiting) {
+  Rig r;
+  r.up();
+  r.handlerCost = 3000;  // the first command takes 3 s
+  r.t.sent.clear();
+  r.t.recv(R"({"v":1,"type":"command","id":"q1","resource":"relay1","command":"set_relay","args":{"on":true},"ttl_ms":5000})");
+  r.t.recv(R"({"v":1,"type":"command","id":"q2","resource":"relay1","command":"set_relay","args":{"on":false},"ttl_ms":2000})");
+  r.t.recv(R"({"v":1,"type":"command","id":"q3","resource":"relay1","command":"set_relay","args":{"on":false},"ttl_ms":4000})");
+  r.c.loop();
+  CHECK_EQ(r.t.sent.size(), (size_t)3);
+  CHECK_EQ(std::string(parse(r.t.sent[0])["status"].as<const char*>()), std::string("done"));
+  CHECK_EQ(std::string(parse(r.t.sent[1])["error"].as<const char*>()), std::string("expired"));
+  CHECK_EQ(std::string(parse(r.t.sent[2])["status"].as<const char*>()), std::string("done"));
+  CHECK_EQ(r.runs, 2);
+}
+
+TEST(unknown_command_resource_and_bad_args) {
+  Rig r;
+  r.up();
+  r.t.sent.clear();
+  r.t.recv(R"({"v":1,"type":"command","id":"u1","resource":"relay1","command":"explode","args":{}})");
+  r.t.recv(R"({"v":1,"type":"command","id":"u2","resource":"nope","command":"set_relay","args":{}})");
+  r.t.recv(R"({"v":1,"type":"command","id":"u3","resource":"relay1","command":"set_relay","args":[1]})");
+  r.t.recv(R"({"v":1,"type":"command","resource":"relay1","command":"set_relay","args":{}})");  // no id: no answer
+  r.c.loop();
+  CHECK_EQ(r.t.sent.size(), (size_t)3);
+  CHECK_EQ(std::string(parse(r.t.sent[0])["error"].as<const char*>()), std::string("unknown_command"));
+  CHECK_EQ(std::string(parse(r.t.sent[1])["error"].as<const char*>()), std::string("unknown_resource"));
+  CHECK_EQ(std::string(parse(r.t.sent[2])["error"].as<const char*>()), std::string("invalid_args"));
+  CHECK_EQ(r.runs, 0);
+}
+
+TEST(commands_dropped_when_socket_drops_before_running) {
+  Rig r;
+  r.up();
+  r.t.recv(R"({"v":1,"type":"command","id":"d1","resource":"relay1","command":"set_relay","args":{"on":true}})");
+  r.t.drop();  // before loop() ran it
+  r.c.loop();
+  CHECK_EQ(r.runs, 0);
+}
+
+// ---- 5. Events with keys --------------------------------------------------------------------------------------
+
+TEST(event_needs_connection_acceptance_and_declaration) {
+  Rig r;
+  CHECK(!r.relay->emit("button_pressed"));
+  CHECK_EQ(std::string(r.c.lastError()), std::string("not_connected"));
+  r.up(R"({})");  // welcome accepted nothing
+  CHECK(!r.relay->emit("button_pressed"));
+  CHECK_EQ(std::string(r.c.lastError()), std::string("not_accepted"));
+  Rig r2;
+  r2.up();
+  CHECK(!r2.relay->emit("door_opened"));
+  CHECK_EQ(std::string(r2.c.lastError()), std::string("unknown_event"));
+}
+
+TEST(event_frame_carries_key_and_payload) {
+  Rig r;
+  r.up();
+  r.t.sent.clear();
+  JsonDocument p;
+  p["count"] = 42;
+  CHECK(r.relay->emit("button_pressed", p.as<JsonVariantConst>(), "press-42"));
+  CHECK_EQ(r.t.last(),
+           std::string(R"({"v":1,"type":"event","resource":"relay1","event":"button_pressed","key":"press-42","payload":{"count":42}})"));
+  CHECK(r.relay->emitJson("button_pressed", R"({"count":43})", "press-43"));
+  CHECK(r.t.last().find(R"("key":"press-43","payload":{"count":43})") != std::string::npos);
+}
+
+TEST(generated_event_keys_are_unique) {
+  Rig r;
+  r.up();
+  r.t.sent.clear();
+  for (int i = 0; i < 20; ++i) r.relay->emit("button_pressed");
+  std::vector<std::string> keys;
+  for (auto& s : r.t.sent) keys.push_back(parse(s)["key"].as<const char*>());
+  CHECK_EQ(keys.size(), (size_t)20);
+  for (size_t i = 0; i < keys.size(); ++i)
+    for (size_t j = i + 1; j < keys.size(); ++j) CHECK(keys[i] != keys[j]);
+  CHECK(!keys[0].empty());
+}
+
+// ---- 6. State ------------------------------------------------------------------------------------------------
+
+TEST(state_sent_after_welcome_and_after_reconnect) {
+  Rig r;
+  JsonDocument s;
+  s["relay"] = false;
+  CHECK(r.relay->report(s.as<JsonVariantConst>()));  // before connecting: kept
+  r.up();
+  CHECK_EQ(r.count("state"), (size_t)1);
+  CHECK(r.t.last() == R"({"v":1,"type":"state","resource":"relay1","state":{"relay":false}})");
+  r.t.drop();
+  r.t.sent.clear();
+  r.advance(3000);
+  r.t.open();
+  r.c.loop();
+  r.t.recv(R"({"v":1,"type":"welcome","endpoint_id":"ep_test","accepted":{"relay1":["set_relay"]}})");
+  r.c.loop();
+  CHECK_EQ(r.count("state"), (size_t)1);
+  CHECK(!r.relay->reportJson("[1,2]"));  // state is an object
+}
+
+TEST(state_at_most_once_a_second_latest_wins) {
+  Rig r;
+  r.up();
+  r.t.sent.clear();
+  r.relay->reportJson(R"({"relay":true})");
+  r.relay->reportJson(R"({"relay":false})");
+  r.relay->reportJson(R"({"relay":true})");
+  CHECK_EQ(r.count("state"), (size_t)1);
+  r.advance(900);
+  CHECK_EQ(r.count("state"), (size_t)1);
+  r.advance(200);
+  CHECK_EQ(r.count("state"), (size_t)2);
+  CHECK(r.t.last() == R"({"v":1,"type":"state","resource":"relay1","state":{"relay":true}})");
+  r.advance(5000);
+  CHECK_EQ(r.count("state"), (size_t)2);  // nothing new to send
+}
+
+// ---- 7. Reconnect with backoff and jitter; revoked stops ---------------------------------------------------------
+
+TEST(backoff_bounds) {
+  // n consecutive failures -> [cap/2, cap], cap = min(60 s, 2^(n+1) s), never below 1 s.
+  uint32_t lo[] = {1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000};
+  uint32_t hi[] = {2000, 4000, 8000, 16000, 32000, 60000, 60000, 60000};
+  for (uint8_t n = 0; n < 8; ++n) {
+    CHECK_EQ(EdgeProtocol::backoffDelayMs(n, 0), lo[n]);
+    CHECK_EQ(EdgeProtocol::backoffDelayMs(n, 0xFFFFFFFFu) >= lo[n], true);
+    uint32_t mx = 0, mn = 0xFFFFFFFF;
+    for (uint32_t k = 0; k < 20000; ++k) {
+      uint32_t d = EdgeProtocol::backoffDelayMs(n, k * 2654435761u);
+      mx = d > mx ? d : mx;
+      mn = d < mn ? d : mn;
+    }
+    CHECK(mn >= lo[n] && mx <= hi[n]);
+    CHECK(mx - mn > (hi[n] - lo[n]) * 9 / 10);  // jitter covers the range
+  }
+  CHECK(EdgeProtocol::backoffDelayMs(255, 12345) <= 60000);
+}
+
+TEST(reconnects_with_growing_delay_and_resets_after_welcome) {
+  Rig r;
+  r.t.rnd = 0xFFFFFFFFu;
+  r.up();
+  r.t.drop();
+  CHECK(r.c.retryDelayMs() >= 1000 && r.c.retryDelayMs() <= 2000);
+  r.advance(r.c.retryDelayMs(), 1);
+  CHECK_EQ(r.t.connectCalls, 2);
+  r.t.refuse(0);
+  CHECK(r.c.retryDelayMs() >= 2000 && r.c.retryDelayMs() <= 4000);
+  r.advance(r.c.retryDelayMs(), 1);
+  r.t.refuse(0);
+  CHECK(r.c.retryDelayMs() >= 4000 && r.c.retryDelayMs() <= 8000);
+  for (int i = 0; i < 10; ++i) {
+    r.advance(r.c.retryDelayMs(), 50);
+    r.t.refuse(0);
+    CHECK(r.c.retryDelayMs() <= 60000);
+  }
+  r.advance(r.c.retryDelayMs(), 50);
+  r.t.open();
+  r.c.loop();
+  r.t.recv(R"({"v":1,"type":"welcome","accepted":{"relay1":[]}})");
+  CHECK_EQ(r.c.failures(), (uint8_t)0);
+  r.t.drop();
+  CHECK(r.c.retryDelayMs() <= 2000);
+}
+
+TEST(revoked_stops_until_key_changes) {
+  Rig r;
+  r.up();
+  r.t.recv(R"({"v":1,"type":"close","reason":"revoked"})");
+  CHECK(r.statuses.back() == "revoked:");
+  CHECK(r.c.stopped());
+  r.t.isOpen = false;
+  r.advance(3600000, 1000);  // an hour
+  CHECK_EQ(r.t.connectCalls, 1);
+  r.c.setKey("are_ep_test_secret");  // same key: still stopped
+  r.advance(120000, 1000);
+  CHECK_EQ(r.t.connectCalls, 1);
+  r.c.setKey("are_ep_test_new");
+  r.c.loop();
+  CHECK_EQ(r.t.connectCalls, 2);
+  CHECK_EQ(r.t.auth, std::string("Bearer are_ep_test_new"));
+}
+
+TEST(rotated_and_replaced_wait_at_least_30s) {
+  for (const char* reason : {"rotated", "replaced"}) {
+    Rig r;
+    r.up();
+    r.t.recv(std::string(R"({"v":1,"type":"close","reason":")") + reason + "\"}");
+    CHECK(r.c.retryDelayMs() >= 30000 && r.c.retryDelayMs() <= 60000);
+    CHECK(!r.c.stopped());
+  }
+  Rig s;
+  s.up();
+  s.t.recv(R"({"v":1,"type":"close","reason":"server_shutdown"})");
+  CHECK(s.c.retryDelayMs() >= 1000 && s.c.retryDelayMs() <= 2000);
+}
+
+TEST(handshake_and_welcome_timeouts) {
+  Rig r;
+  r.c.loop();  // attempt, never opens
+  r.advance(31000, 1000);
+  CHECK(r.t.connectCalls >= 1 && r.c.retryDelayMs() > 0);
+  CHECK(r.statuses.back().rfind("disconnected", 0) == 0 || r.statuses.back().rfind("connecting", 0) == 0);
+  Rig w;
+  w.c.loop();
+  w.t.open();
+  w.c.loop();  // hello, no welcome
+  w.advance(31000, 1000);
+  CHECK(w.t.connectCalls >= 2 || w.c.retryDelayMs() > 0);
+  CHECK(!w.c.ready());
+}
+
+// ---- 8. Limits ------------------------------------------------------------------------------------------------
+
+TEST(event_burst_50_then_10_per_second) {
+  Rig r;
+  r.up();
+  r.t.sent.clear();
+  int ok = 0;
+  for (int i = 0; i < 100; ++i) ok += r.relay->emit("button_pressed") ? 1 : 0;
+  CHECK_EQ(ok, 50);
+  CHECK_EQ(std::string(r.c.lastError()), std::string("rate_limited"));
+  r.t.now += 1000;
+  ok = 0;
+  for (int i = 0; i < 100; ++i) ok += r.relay->emit("button_pressed") ? 1 : 0;
+  CHECK_EQ(ok, 10);
+  // Sustained: one event every 100 ms always passes.
+  r.t.now += 5000;
+  ok = 0;
+  for (int i = 0; i < 300; ++i) {
+    r.t.now += 100;
+    ok += r.relay->emit("button_pressed") ? 1 : 0;
+  }
+  CHECK_EQ(ok, 300);
+}
+
+TEST(frames_over_64kb_are_refused) {
+  Rig r;
+  r.up();
+  r.t.sent.clear();
+  std::string big(36000, 'x');  // one JSON string holds at most 65535 characters
+  JsonDocument p;
+  p["a"] = big;
+  p["b"] = big;
+  CHECK(!r.relay->emit("button_pressed", p.as<JsonVariantConst>(), "big"));
+  CHECK_EQ(std::string(r.c.lastError()), std::string("too_large"));
+  CHECK(!r.relay->report(p.as<JsonVariantConst>()));
+  CHECK(r.t.sent.empty());
+  // Inbound frames over 64 KB are ignored.
+  std::string cmd = R"({"v":1,"type":"command","id":"big","resource":"relay1","command":"set_relay","args":{"on":true,"p1":")" +
+                    std::string(36000, 'y') + R"(","p2":")" + std::string(36000, 'y') + "\"}}";
+  r.t.recv(cmd);
+  r.c.loop();
+  CHECK(r.t.sent.empty());
+  CHECK_EQ(r.runs, 0);
+}
+
+TEST(json_nesting_limit_is_32) {
+  Rig r;
+  r.up();
+  auto nested = [](int depth) {
+    std::string s;
+    for (int i = 0; i < depth; ++i) s += "{\"a\":";
+    s += "1";
+    for (int i = 0; i < depth; ++i) s += "}";
+    return s;
+  };
+  // frame object (1) + args (1) + "on" sibling + 29 nested = 31 levels: accepted.
+  r.command("n1", (std::string(R"({"on":true,"x":)") + nested(29) + "}").c_str());
+  CHECK_EQ(r.runs, 1);
+  r.command("n2", (std::string(R"({"on":true,"x":)") + nested(40) + "}").c_str());
+  CHECK_EQ(r.runs, 1);  // too deep: not parsed, not run
+}
+
+TEST(welcome_lists_accepted_and_pending) {
+  Rig r;
+  r.up(R"({"relay1":["set_relay"]})");
+  CHECK(r.c.accepted("relay1"));
+  CHECK(r.c.accepted("relay1", "set_relay"));
+  CHECK(!r.c.accepted("relay1", "other"));
+  r.t.recv(R"({"v":1,"type":"welcome","endpoint_id":"ep_test","accepted":{"relay1":[]},"pending":{"relay1":["set_relay"]}})");
+  CHECK(!r.c.accepted("relay1", "set_relay"));
+  CHECK(r.c.pending("relay1", "set_relay"));
+  CHECK_EQ(std::string(r.c.endpointId()), std::string("ep_test"));
+}
+
+// ---- Phase 3: desired state and welcome.recheck -------------------------------------------------------------
+
+static void reconnectWith(Rig& r, const char* welcomeExtra) {
+  r.t.drop();
+  r.advance(3000);
+  r.t.open();
+  r.c.loop();
+  r.t.sent.clear();
+  r.t.recv(std::string(R"({"v":1,"type":"welcome","endpoint_id":"ep_test","accepted":{"relay1":["set_relay"]},"pending":{})") +
+           welcomeExtra + "}");
+  r.c.loop();
+}
+
+TEST(desired_is_applied_then_reported) {
+  Rig r;
+  std::vector<std::string> seen;
+  r.relay->onDesired([&](JsonObject desired, JsonObject state) {
+    std::string s;
+    serializeJson(desired, s);
+    seen.push_back(s);
+    r.relayOn = desired["relay"].as<bool>();
+    state["relay"] = r.relayOn;  // the device's own reading
+    return true;
+  });
+  r.up();
+  r.t.sent.clear();
+  r.t.recv(R"({"v":1,"type":"desired","resource":"relay1","state":{"relay":true}})");
+  CHECK(seen.empty());  // not inside the transport callback
+  r.c.loop();
+  CHECK_EQ(seen.size(), (size_t)1);
+  CHECK(r.relayOn);
+  CHECK_EQ(r.count("state"), (size_t)1);
+  CHECK_EQ(r.t.last(), std::string(R"({"v":1,"type":"state","resource":"relay1","state":{"relay":true}})"));
+  r.c.loop();
+  CHECK_EQ(seen.size(), (size_t)1);  // applied once
+}
+
+TEST(desired_merges_into_last_state_when_handler_fills_nothing) {
+  Rig r;
+  int calls = 0;
+  r.relay->onDesired([&](JsonObject desired, JsonObject) {
+    ++calls;
+    r.relayOn = desired["relay"].as<bool>();
+    return true;
+  });
+  r.relay->reportJson(R"({"relay":false,"uptime":5})");
+  r.up();
+  r.advance(1100);
+  r.t.sent.clear();
+  r.t.recv(R"({"v":1,"type":"desired","resource":"relay1","state":{"relay":true}})");
+  r.c.loop();
+  CHECK_EQ(calls, 1);
+  CHECK_EQ(r.t.last(), std::string(R"({"v":1,"type":"state","resource":"relay1","state":{"relay":true,"uptime":5}})"));
+}
+
+TEST(desired_not_applied_reports_the_real_state) {
+  Rig r;
+  r.relay->onDesired([&](JsonObject, JsonObject state) {
+    state["relay"] = false;  // stuck relay
+    return false;
+  });
+  r.up();
+  r.t.sent.clear();
+  r.t.recv(R"({"v":1,"type":"desired","resource":"relay1","state":{"relay":true}})");
+  r.c.loop();
+  CHECK_EQ(r.t.last(), std::string(R"({"v":1,"type":"state","resource":"relay1","state":{"relay":false}})"));
+
+  Rig q;
+  q.relay->onDesired([&](JsonObject, JsonObject) { return false; });
+  q.up();
+  q.t.sent.clear();
+  q.t.recv(R"({"v":1,"type":"desired","resource":"relay1","state":{"relay":true}})");
+  q.c.loop();
+  CHECK_EQ(q.count("state"), (size_t)0);  // failed and nothing to report
+}
+
+TEST(desired_latest_wins_and_bad_frames_are_ignored) {
+  Rig r;
+  std::vector<std::string> seen;
+  r.relay->onDesired([&](JsonObject desired, JsonObject) {
+    std::string s;
+    serializeJson(desired, s);
+    seen.push_back(s);
+    return true;
+  });
+  r.up();
+  r.t.sent.clear();
+  r.t.recv(R"({"v":1,"type":"desired","resource":"relay1","state":{"relay":false}})");
+  r.t.recv(R"({"v":1,"type":"desired","resource":"relay1","state":{"relay":true}})");
+  r.t.recv(R"({"v":1,"type":"desired","resource":"nope","state":{"relay":true}})");
+  r.t.recv(R"({"v":1,"type":"desired","resource":"relay1","state":[1]})");
+  r.t.recv(R"({"v":1,"type":"desired","resource":"relay1"})");
+  r.c.loop();
+  CHECK_EQ(seen.size(), (size_t)1);
+  CHECK_EQ(seen.empty() ? std::string() : seen[0], std::string(R"({"relay":true})"));
+  CHECK_EQ(r.count("error"), (size_t)0);  // nothing is answered
+
+  Rig n;  // no handler: ignored, nothing reported
+  n.up();
+  n.t.sent.clear();
+  n.t.recv(R"({"v":1,"type":"desired","resource":"relay1","state":{"relay":true}})");
+  n.c.loop();
+  CHECK_EQ(n.t.sent.size(), (size_t)0);
+}
+
+TEST(desired_after_reconnect_is_applied_again) {
+  Rig r;
+  int calls = 0;
+  r.relay->onDesired([&](JsonObject, JsonObject) { return ++calls, true; });
+  r.up();
+  r.t.recv(R"({"v":1,"type":"desired","resource":"relay1","state":{"relay":true}})");
+  r.c.loop();
+  reconnectWith(r, "");
+  r.t.recv(R"({"v":1,"type":"desired","resource":"relay1","state":{"relay":true}})");
+  r.c.loop();
+  CHECK_EQ(calls, 2);
+}
+
+TEST(recheck_answers_remembered_ids_only) {
+  Rig r;
+  r.up();
+  std::string done = r.command("cmd_ran", R"({"on":true})");
+  std::string failed = r.command("cmd_bad", R"({"on":"x"})");
+  CHECK_EQ(r.runs, 2);
+  reconnectWith(r, R"(,"recheck":["cmd_ran","cmd_never_seen","cmd_bad",7,""])");
+  std::vector<std::string> acks;
+  for (auto& f : r.t.sent)
+    if (parse(f)["type"] == "ack") acks.push_back(f);
+  CHECK_EQ(acks.size(), (size_t)2);
+  CHECK_EQ(acks.size() > 0 ? acks[0] : std::string(), done);
+  CHECK_EQ(acks.size() > 1 ? acks[1] : std::string(), failed);
+  CHECK_EQ(r.runs, 2);  // nothing ran again
+  CHECK_EQ(r.c.rechecksAnswered(), 2u);
+}
+
+TEST(recheck_forgets_ids_beyond_the_window) {
+  Rig r;
+  r.up();
+  r.command("cmd_old", R"({"on":true})");
+  for (int i = 0; i < 32; ++i) r.command(("cmd_" + std::to_string(i)).c_str(), R"({"on":true})");
+  reconnectWith(r, R"(,"recheck":["cmd_old","cmd_31"])");
+  CHECK_EQ(r.count("ack"), (size_t)1);
+  CHECK(r.t.sent.size() > 0 && r.t.sent[0].find("cmd_31") != std::string::npos);
+}
+
+int main() {
+  for (auto& t : tests()) {
+    g_test = t.name;
+    int before = g_failed;
+    t.fn();
+    printf("%s %s\n", g_failed == before ? "PASS" : "FAIL", t.name);
+  }
+  printf("\n%zu tests, %d checks, %d failed\n", tests().size(), g_checks, g_failed);
+  return g_failed ? 1 : 0;
+}

@@ -1,0 +1,146 @@
+package main
+
+import (
+	"encoding/json"
+	"net"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+const demoDoc = `{"resources":[{"key":"relay1","resource_type":"device","name":"Living room switch",
+"commands":{"set_relay":{"class":"undoable","input_schema":{"type":"object","properties":{"on":{"type":"boolean"}},"required":["on"],"additionalProperties":false}}},
+"events":{"button_pressed":{"payload_schema":{"type":"object"}}},
+"state_schema":{"type":"object","properties":{"relay":{"type":"boolean"}}}}]}`
+
+func TestParseDocumentAcceptsDemo(t *testing.T) {
+	doc, problems := parseDocument([]byte(demoDoc))
+	if problems != nil {
+		t.Fatalf("problems: %v", problems)
+	}
+	r := doc.resource("relay1")
+	if r == nil || r.compiledInputs["set_relay"] == nil || r.compiledState == nil {
+		t.Fatalf("schemas not compiled: %+v", r)
+	}
+	if err := validate(r.compiledState, json.RawMessage(`{"relay":true}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := validate(r.compiledState, json.RawMessage(`{"relay":"on"}`)); err == nil {
+		t.Fatal("state with a string relay passed")
+	}
+}
+
+func TestParseDocumentRefuses(t *testing.T) {
+	cases := map[string]string{
+		"unknown field":  `{"resources":[{"key":"r","resource_type":"device","colour":"red"}]}`,
+		"bad key":        `{"resources":[{"key":"Relay","resource_type":"device"}]}`,
+		"bad class":      `{"resources":[{"key":"r","commands":{"x":{"class":"maybe","input_schema":{}}}}]}`,
+		"remote ref":     `{"resources":[{"key":"r","state_schema":{"$ref":"https://example.com/s.json"}}]}`,
+		"schema array":   `{"resources":[{"key":"r","state_schema":[1]}]}`,
+		"bad schema":     `{"resources":[{"key":"r","state_schema":{"type":"nope"}}]}`,
+		"duplicate key":  `{"resources":[{"key":"r"},{"key":"r"}]}`,
+		"draft 7 schema": `{"resources":[{"key":"r","state_schema":{"$schema":"http://json-schema.org/draft-07/schema#"}}]}`,
+	}
+	for name, raw := range cases {
+		if _, problems := parseDocument([]byte(raw)); problems == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestSynthesizeArgs(t *testing.T) {
+	doc, _ := parseDocument([]byte(demoDoc))
+	r := doc.resource("relay1")
+	args := synthesizeArgs(r.Commands["set_relay"].InputSchema)
+	if string(args) != `{"on":true}` {
+		t.Fatalf("args %s", args)
+	}
+	if err := validate(r.compiledInputs["set_relay"], args); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBackoffAndJitterJudgement(t *testing.T) {
+	ok := &check{}
+	checkBackoff(ok, []time.Duration{1300 * time.Millisecond, 2600 * time.Millisecond, 5100 * time.Millisecond})
+	if ok.failed {
+		t.Fatalf("good gaps failed: %v", ok.notes)
+	}
+	fast := &check{}
+	checkBackoff(fast, []time.Duration{50 * time.Millisecond, 60 * time.Millisecond})
+	if !fast.failed {
+		t.Fatal("fast retries passed")
+	}
+	flat := &check{}
+	checkBackoff(flat, []time.Duration{time.Second, time.Second, time.Second})
+	if !flat.failed {
+		t.Fatal("constant 1 s retries passed")
+	}
+	if !noJitter([]time.Duration{time.Second, 2 * time.Second, 4 * time.Second}) {
+		t.Fatal("exact powers of two not flagged")
+	}
+	if noJitter([]time.Duration{1300 * time.Millisecond, 2 * time.Second}) {
+		t.Fatal("jittered gaps flagged")
+	}
+}
+
+func TestMaxPerSecond(t *testing.T) {
+	base := time.Now()
+	var ts []time.Time
+	for i := 0; i < 50; i++ {
+		ts = append(ts, base)
+	}
+	for i := 1; i <= 10; i++ {
+		ts = append(ts, base.Add(time.Duration(i)*100*time.Millisecond))
+	}
+	if got := maxPerSecond(ts); got != 59 {
+		t.Fatalf("got %d", got)
+	}
+}
+
+// A client that retries without backoff and announces an invalid document must fail checks 1 and 2.
+func TestBadClientFails(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config{addr: ln.Addr().String(), key: "are_ep_t_k", endpointID: "ep_t", path: "/v1/edge/connect",
+		pingInterval: time.Second, soak: time.Second, firstWait: 5 * time.Second, eventWait: time.Second,
+		revokeWait: time.Second, burstMin: 50}
+	s := newSession(cfg)
+	done := make(chan int)
+	go func() { done <- s.execute(ln) }()
+
+	url := "ws://" + ln.Addr().String() + "/v1/edge/connect"
+	h := http.Header{"Authorization": {"Bearer are_ep_t_k"}}
+	var c *websocket.Conn
+	for i := 0; i < 3 && c == nil; i++ { // no backoff at all
+		c, _, _ = websocket.DefaultDialer.Dial(url, h)
+	}
+	if c == nil {
+		t.Fatal("never connected")
+	}
+	_ = c.WriteJSON(map[string]any{"v": 1, "type": "hello", "fw": "bad-1",
+		"capabilities": json.RawMessage(`{"resources":[{"key":"relay1","commands":{"x":{"class":"maybe"}}}]}`)})
+	_, msg, _ := c.ReadMessage()
+	if !strings.Contains(string(msg), "invalid_capabilities") {
+		t.Errorf("want an invalid_capabilities error frame, got %s", msg)
+	}
+	select {
+	case code := <-done:
+		if code == 0 {
+			t.Fatal("bad client passed")
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("run did not finish")
+	}
+	if !s.checks[1].failed {
+		t.Errorf("check 1 passed for a client without backoff: %v", s.checks[1].notes)
+	}
+	if !s.checks[2].failed {
+		t.Errorf("check 2 passed for an invalid document")
+	}
+}

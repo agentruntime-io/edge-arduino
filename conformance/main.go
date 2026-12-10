@@ -1,0 +1,1100 @@
+// Command edge-conformance is a local test server for AgentRuntime Edge device clients. It speaks the cloud side of
+// the Edge protocol (version 1) on localhost, accepts one test key, and runs the ten checks of the conformance
+// checklist (PORTING.md section 4) against the client that connects, printing PASS or FAIL for each.
+//
+//	go run . -quick                 # short soak and waits, for a desk run
+//	go run .                        # the full checklist: an hour of pings
+//
+// Point the client at ws://<addr>/v1/edge/connect with the key printed at start (or -key).
+package main
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"math"
+	"net"
+	"net/http"
+	"os"
+	"reflect"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+const numChecks = 10
+
+const (
+	maxFrameBytes = 64 * 1024
+	eventRate     = 10.0
+	eventBurst    = 50.0
+	stateInterval = time.Second
+	pongDeadline  = 10 * time.Second
+	ackDeadline   = 10 * time.Second
+)
+
+type config struct {
+	addr, key, endpointID, path string
+	pingInterval, soak          time.Duration
+	firstWait, eventWait        time.Duration
+	revokeWait                  time.Duration
+	burstMin                    int
+	command, args               string
+	tlsCert, tlsKey             string
+}
+
+func main() {
+	var cfg config
+	quick := flag.Bool("quick", false, "short run: 2 s pings, 20 s soak, 30 s event wait, 15 s revoke wait")
+	flag.StringVar(&cfg.addr, "addr", "127.0.0.1:8787", "listen address")
+	flag.StringVar(&cfg.key, "key", "are_ep_conformance_localtest", "the only key accepted")
+	flag.StringVar(&cfg.endpointID, "endpoint-id", "ep_conformance", "endpoint id sent in welcome")
+	flag.StringVar(&cfg.path, "path", "/v1/edge/connect", "WebSocket path")
+	flag.DurationVar(&cfg.pingInterval, "ping-interval", 30*time.Second, "ping period")
+	flag.DurationVar(&cfg.soak, "soak", time.Hour, "how long pings must be answered (checklist: an hour)")
+	flag.DurationVar(&cfg.firstWait, "first-wait", 5*time.Minute, "how long to wait for the client's first attempt")
+	flag.DurationVar(&cfg.eventWait, "event-wait", 2*time.Minute, "how long to wait for an event, a state and a burst")
+	flag.DurationVar(&cfg.revokeWait, "revoke-wait", 150*time.Second, "how long the client must stay away after revoked")
+	flag.IntVar(&cfg.burstMin, "burst-min", 50, "events within one second that count as a burst test")
+	flag.StringVar(&cfg.command, "command", "", "resource/command to test (default: the first declared)")
+	flag.StringVar(&cfg.args, "args", "", "JSON arguments for -command (default: built from its input schema)")
+	flag.StringVar(&cfg.tlsCert, "tls-cert", "", "serve wss:// with this certificate (PEM)")
+	flag.StringVar(&cfg.tlsKey, "tls-key", "", "private key for -tls-cert (PEM)")
+	flag.Parse()
+	if *quick {
+		set := map[string]bool{}
+		flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
+		def := func(name string, d *time.Duration, v time.Duration) {
+			if !set[name] {
+				*d = v
+			}
+		}
+		def("ping-interval", &cfg.pingInterval, 2*time.Second)
+		def("soak", &cfg.soak, 20*time.Second)
+		def("event-wait", &cfg.eventWait, 30*time.Second)
+		def("revoke-wait", &cfg.revokeWait, 15*time.Second)
+	}
+	os.Exit(run(cfg))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Server side: connection attempts and sockets.
+
+type attempt struct {
+	at     time.Time
+	auth   string
+	query  string
+	status int // 101 accepted, else the HTTP status sent
+}
+
+type inFrame struct {
+	at   time.Time
+	raw  []byte
+	typ  string
+	bin  bool
+	m    map[string]json.RawMessage
+	perr error
+}
+
+type conn struct {
+	ws     *websocket.Conn
+	wmu    sync.Mutex
+	frames chan inFrame
+}
+
+func (c *conn) send(v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	return c.ws.WriteMessage(websocket.TextMessage, b)
+}
+
+// kill drops the TCP connection without a close frame, like a crashed or redeployed server.
+func (c *conn) kill() { _ = c.ws.UnderlyingConn().Close() }
+
+func (c *conn) readLoop() {
+	defer close(c.frames)
+	c.ws.SetReadLimit(1 << 20) // larger than the protocol limit, so oversize frames are seen and reported
+	for {
+		mt, data, err := c.ws.ReadMessage()
+		if err != nil {
+			return
+		}
+		f := inFrame{at: time.Now(), raw: data, bin: mt != websocket.TextMessage}
+		if !f.bin {
+			f.perr = json.Unmarshal(data, &f.m)
+			if f.perr == nil {
+				_ = json.Unmarshal(f.m["type"], &f.typ)
+			}
+		}
+		c.frames <- f
+	}
+}
+
+type server struct {
+	cfg      config
+	mu       sync.Mutex
+	plan     []int
+	revoked  bool
+	attempts chan attempt
+	conns    chan *conn
+	upgrader websocket.Upgrader
+}
+
+func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != s.cfg.path {
+		http.NotFound(w, r)
+		return
+	}
+	a := attempt{at: time.Now(), auth: r.Header.Get("Authorization"), query: r.URL.RawQuery, status: 101}
+	s.mu.Lock()
+	if len(s.plan) > 0 {
+		a.status = s.plan[0]
+		s.plan = s.plan[1:]
+	}
+	if s.revoked {
+		a.status = http.StatusUnauthorized
+	}
+	s.mu.Unlock()
+	if a.status == 101 && a.auth != "Bearer "+s.cfg.key {
+		a.status = http.StatusUnauthorized
+	}
+	select {
+	case s.attempts <- a:
+	default:
+	}
+	if a.status != 101 {
+		http.Error(w, http.StatusText(a.status), a.status)
+		return
+	}
+	ws, err := s.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	c := &conn{ws: ws, frames: make(chan inFrame, 256)}
+	s.conns <- c
+	c.readLoop()
+}
+
+func (s *server) setPlan(p ...int) {
+	s.mu.Lock()
+	s.plan = p
+	s.mu.Unlock()
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The checks.
+
+type check struct {
+	title  string
+	ran    bool
+	failed bool
+	notes  []string
+}
+
+func (c *check) fail(format string, args ...any) {
+	c.ran = true
+	c.failed = true
+	c.notes = append(c.notes, fmt.Sprintf(format, args...))
+}
+func (c *check) note(format string, args ...any) {
+	c.ran = true
+	c.notes = append(c.notes, fmt.Sprintf(format, args...))
+}
+
+type session struct {
+	cfg    config
+	srv    *server
+	start  time.Time
+	checks [numChecks + 1]*check
+	mu     sync.Mutex
+
+	doc       *document
+	accepted  map[string][]string
+	helloCaps []byte
+
+	// events, state and limits (under mu)
+	eventKeys   map[string]bool
+	eventsOK    int
+	eventTimes  []time.Time
+	duplicates  int
+	tokens      float64
+	tokensAt    time.Time
+	stateAt     map[string]time.Time
+	statesOK    int
+	states      []stateSeen // every valid state, in arrival order
+	commandID   string      // the command of check 4 and its first ack, for check 10
+	commandAck  map[string]json.RawMessage
+	limitIssues int
+
+	// pings (under mu)
+	pings, pongs, missed int
+	maxPong              time.Duration
+}
+
+type stateSeen struct {
+	at       time.Time
+	resource string
+	state    json.RawMessage
+}
+
+func (s *session) logf(format string, args ...any) {
+	fmt.Printf("[%6.1fs] %s\n", time.Since(s.start).Seconds(), fmt.Sprintf(format, args...))
+}
+
+// live is one accepted connection with its frames routed by type.
+type live struct {
+	c      *conn
+	hello  chan inFrame
+	pong   chan inFrame
+	ack    chan inFrame
+	closed chan struct{}
+}
+
+func (s *session) route(c *conn) *live {
+	l := &live{c: c, hello: make(chan inFrame, 4), pong: make(chan inFrame, 64), ack: make(chan inFrame, 64), closed: make(chan struct{})}
+	go func() {
+		defer close(l.closed)
+		for f := range c.frames {
+			if len(f.raw) > maxFrameBytes {
+				s.limit("frame of %d bytes (limit 64 KB)", len(f.raw))
+				_ = c.send(errFrame("frame_too_large", "frames are at most 64 KB", ""))
+				continue
+			}
+			if f.bin {
+				s.checks[2].note("client sent a binary frame; the protocol uses text frames only")
+				continue
+			}
+			if f.perr != nil {
+				_ = c.send(errFrame("invalid_json", "frame is not a JSON object", ""))
+				continue
+			}
+			var v int
+			_ = json.Unmarshal(f.m["v"], &v)
+			if v != 1 {
+				_ = c.send(errFrame("unsupported_version", "v must be 1", ""))
+				continue
+			}
+			switch f.typ {
+			case "hello":
+				l.hello <- f
+			case "pong":
+				select {
+				case l.pong <- f:
+				default:
+				}
+			case "ack":
+				select {
+				case l.ack <- f:
+				default:
+				}
+			case "event":
+				s.onEvent(c, f)
+			case "state":
+				s.onState(c, f)
+			default:
+				_ = c.send(errFrame("unknown_type", "unknown frame type "+f.typ, ""))
+				s.logf("refused unknown frame type %q", f.typ)
+			}
+		}
+	}()
+	return l
+}
+
+func errFrame(code, msg, id string) map[string]any {
+	m := map[string]any{"v": 1, "type": "error", "code": code, "message": msg}
+	if id != "" {
+		m["id"] = id
+	}
+	return m
+}
+
+func (s *session) limit(format string, args ...any) {
+	s.mu.Lock()
+	s.limitIssues++
+	s.mu.Unlock()
+	s.checks[8].fail(format, args...)
+	s.logf("LIMIT: "+format, args...)
+}
+
+func str(raw json.RawMessage) string {
+	var v string
+	_ = json.Unmarshal(raw, &v)
+	return v
+}
+
+func (s *session) onEvent(c *conn, f inFrame) {
+	resource, name, key := str(f.m["resource"]), str(f.m["event"]), str(f.m["key"])
+	s.mu.Lock()
+	// rate limit: 10/s, burst 50, refilled by arrival time; 0.2 token slack for network jitter
+	s.tokens = math.Min(eventBurst, s.tokens+f.at.Sub(s.tokensAt).Seconds()*eventRate)
+	s.tokensAt = f.at
+	over := s.tokens < 0.8
+	if !over {
+		s.tokens--
+	}
+	s.eventTimes = append(s.eventTimes, f.at)
+	s.mu.Unlock()
+	if over {
+		s.limit("event over the rate limit (10/s, burst 50)")
+		_ = c.send(errFrame("rate_limited", "over 10 events per second (burst 50)", ""))
+		return
+	}
+	r := s.doc.resource(resource)
+	switch {
+	case r == nil || s.accepted[resource] == nil:
+		s.checks[5].fail("event for resource %q, which is not accepted", resource)
+		_ = c.send(errFrame("unknown_resource", "resource not accepted", ""))
+		return
+	case r.Events == nil || !hasKey(r.Events, name):
+		s.checks[5].fail("event %q is not declared by %q", name, resource)
+		_ = c.send(errFrame("unknown_event", "event not declared", ""))
+		return
+	case key == "":
+		s.checks[5].fail("event %s/%s has no key", resource, name)
+	}
+	payload := f.m["payload"]
+	if absent(payload) {
+		payload = json.RawMessage(`{}`)
+	}
+	if err := validate(r.compiledEvents[name], payload); err != nil {
+		s.checks[5].fail("event %s/%s payload fails payload_schema: %v", resource, name, err)
+		_ = c.send(errFrame("invalid_payload", err.Error(), ""))
+		return
+	}
+	s.mu.Lock()
+	dup := key != "" && s.eventKeys[key]
+	if dup {
+		s.duplicates++
+	} else {
+		s.eventKeys[key] = true
+		s.eventsOK++
+	}
+	n := s.eventsOK
+	s.mu.Unlock()
+	if dup {
+		s.logf("event %s/%s key %q seen before: deduplicated (starts no second workflow)", resource, name, key)
+	} else if n <= 3 || n%25 == 0 {
+		s.logf("event %s/%s key %q accepted (%d so far)", resource, name, key, n)
+	}
+}
+
+func hasKey[V any](m map[string]V, k string) bool { _, ok := m[k]; return ok }
+
+func (s *session) onState(c *conn, f inFrame) {
+	resource := str(f.m["resource"])
+	r := s.doc.resource(resource)
+	if r == nil || s.accepted[resource] == nil {
+		s.checks[6].fail("state for resource %q, which is not accepted", resource)
+		_ = c.send(errFrame("unknown_resource", "resource not accepted", ""))
+		return
+	}
+	s.mu.Lock()
+	last, seen := s.stateAt[resource]
+	s.stateAt[resource] = f.at
+	s.mu.Unlock()
+	if seen && f.at.Sub(last) < stateInterval-100*time.Millisecond {
+		s.limit("two state frames for %q %d ms apart (limit 1 per second)", resource, f.at.Sub(last).Milliseconds())
+		_ = c.send(errFrame("rate_limited", "at most 1 state update per second per resource", ""))
+		return
+	}
+	if r.compiledState == nil {
+		s.checks[6].fail("resource %q sent state but declares no state_schema", resource)
+		return
+	}
+	if err := validate(r.compiledState, f.m["state"]); err != nil {
+		s.checks[6].fail("state of %q fails state_schema: %v", resource, err)
+		_ = c.send(errFrame("invalid_state", err.Error(), ""))
+		return
+	}
+	s.mu.Lock()
+	s.statesOK++
+	n := s.statesOK
+	s.states = append(s.states, stateSeen{at: f.at, resource: resource, state: f.m["state"]})
+	s.mu.Unlock()
+	if n <= 3 {
+		s.logf("state of %s accepted: %s", resource, string(f.m["state"]))
+	}
+}
+
+// pinger sends a ping every interval and expects a pong within 10 seconds, until the connection closes.
+func (s *session) pinger(l *live, stop <-chan struct{}) {
+	t := time.NewTicker(s.cfg.pingInterval)
+	defer t.Stop()
+	n := 0
+	for {
+		select {
+		case <-stop:
+			return
+		case <-l.closed:
+			return
+		case <-t.C:
+		}
+		n++
+		id := fmt.Sprintf("p%d", n)
+		for len(l.pong) > 0 {
+			<-l.pong
+		}
+		sent := time.Now()
+		if l.c.send(map[string]any{"v": 1, "type": "ping", "id": id}) != nil {
+			return
+		}
+		s.mu.Lock()
+		s.pings++
+		s.mu.Unlock()
+		select {
+		case <-l.pong:
+			d := time.Since(sent)
+			s.mu.Lock()
+			s.pongs++
+			if d > s.maxPong {
+				s.maxPong = d
+			}
+			s.mu.Unlock()
+		case <-time.After(pongDeadline):
+			s.mu.Lock()
+			s.missed++
+			s.mu.Unlock()
+			s.checks[3].fail("ping %s not answered within 10 s", id)
+		case <-l.closed:
+			s.uncountPing()
+			return
+		case <-stop: // the soak ended while this ping was out: it does not count
+			s.uncountPing()
+			return
+		}
+	}
+}
+
+func (s *session) waitAttempt(d time.Duration) (attempt, bool) {
+	select {
+	case a := <-s.srv.attempts:
+		return a, true
+	case <-time.After(d):
+		return attempt{}, false
+	}
+}
+
+func (s *session) waitConn(d time.Duration) (*conn, bool) {
+	select {
+	case c := <-s.srv.conns:
+		return c, true
+	case <-time.After(d):
+		return nil, false
+	}
+}
+
+// greet waits for hello on a new connection, validates it (check 2) and answers welcome; extra fields are added
+// to the welcome (recheck).
+func (s *session) greet(l *live, first bool, extra map[string]any) bool {
+	c2 := s.checks[2]
+	var h inFrame
+	select {
+	case h = <-l.hello:
+	case <-l.closed:
+		c2.fail("connection closed before hello")
+		return false
+	case <-time.After(10 * time.Second):
+		c2.fail("no hello within 10 s of connecting")
+		return false
+	}
+	var fw string
+	if err := json.Unmarshal(h.m["fw"], &fw); err != nil || fw == "" {
+		c2.fail("hello has no fw (firmware version) string")
+	}
+	caps := h.m["capabilities"]
+	doc, problems := parseDocument(caps)
+	if problems != nil {
+		for _, p := range problems {
+			c2.fail("capability document: %s", p)
+		}
+		_ = l.c.send(errFrame("invalid_capabilities", strings.Join(problems, "; "), ""))
+		return false
+	}
+	if first {
+		s.doc = doc
+		s.accepted = map[string][]string{}
+		for _, r := range doc.Resources {
+			s.accepted[r.Key] = sortedKeys(r.Commands)
+		}
+		c2.note("hello from %q with %d resource(s): %s", fw, len(doc.Resources), resourceSummary(doc))
+	} else if !bytes.Equal(compact(caps), compact(s.helloCaps)) {
+		c2.note("capability document changed on reconnect")
+	}
+	if first {
+		s.helloCaps = compact(caps)
+	}
+	welcome := map[string]any{"v": 1, "type": "welcome", "endpoint_id": s.cfg.endpointID, "accepted": s.accepted, "pending": map[string]any{}}
+	for k, v := range extra {
+		welcome[k] = v
+	}
+	if err := l.c.send(welcome); err != nil {
+		c2.fail("could not send welcome: %v", err)
+		return false
+	}
+	s.logf("hello ok; welcome sent")
+	return true
+}
+
+func compact(raw []byte) []byte {
+	var b bytes.Buffer
+	if json.Compact(&b, raw) != nil {
+		return raw
+	}
+	return b.Bytes()
+}
+
+func resourceSummary(d *document) string {
+	var parts []string
+	for _, r := range d.Resources {
+		parts = append(parts, fmt.Sprintf("%s (commands %v, events %v, state %v)", r.Key, sortedKeys(r.Commands), sortedKeys(r.Events), !absent(r.StateSchema)))
+	}
+	return strings.Join(parts, "; ")
+}
+
+func newID(prefix string) string {
+	b := make([]byte, 6)
+	_, _ = rand.Read(b)
+	return prefix + hex.EncodeToString(b)
+}
+
+// waitAck waits for the ack of one command id.
+func waitAck(l *live, id string, d time.Duration) (map[string]json.RawMessage, time.Duration, bool) {
+	start := time.Now()
+	deadline := time.After(d)
+	for {
+		select {
+		case f := <-l.ack:
+			if str(f.m["id"]) == id {
+				return f.m, time.Since(start), true
+			}
+		case <-deadline:
+			return nil, 0, false
+		case <-l.closed:
+			return nil, 0, false
+		}
+	}
+}
+
+func sameJSON(a, b json.RawMessage) bool {
+	var x, y any
+	if json.Unmarshal(a, &x) != nil || json.Unmarshal(b, &y) != nil {
+		return bytes.Equal(a, b)
+	}
+	return reflect.DeepEqual(x, y)
+}
+
+func (s *session) checkCommands(l *live) {
+	c := s.checks[4]
+	resource, name := "", ""
+	if s.cfg.command != "" {
+		parts := strings.SplitN(s.cfg.command, "/", 2)
+		if len(parts) == 2 {
+			resource, name = parts[0], parts[1]
+		}
+	} else {
+		for _, r := range s.doc.Resources {
+			if len(r.Commands) > 0 {
+				resource, name = r.Key, sortedKeys(r.Commands)[0]
+				break
+			}
+		}
+	}
+	r := s.doc.resource(resource)
+	if r == nil || !hasKey(r.Commands, name) {
+		c.fail("no command to test (declare one, or pass -command resource/command)")
+		return
+	}
+	args := json.RawMessage(s.cfg.args)
+	if s.cfg.args == "" {
+		args = synthesizeArgs(r.Commands[name].InputSchema)
+	}
+	if err := validate(r.compiledInputs[name], args); err != nil {
+		c.fail("arguments %s do not pass the input schema of %s/%s (pass -args): %v", args, resource, name, err)
+		return
+	}
+	id := newID("cmd_")
+	cmd := map[string]any{"v": 1, "type": "command", "id": id, "resource": resource, "command": name, "args": args, "ttl_ms": 10000}
+	s.logf("command %s/%s %s id %s ttl 10 s", resource, name, args, id)
+	_ = l.c.send(cmd)
+	first, took, ok := waitAck(l, id, ackDeadline)
+	if !ok {
+		c.fail("no ack for command %s within its ttl_ms (10 s)", id)
+		return
+	}
+	status := str(first["status"])
+	if status != "done" && status != "failed" {
+		c.fail("ack status %q: must be done or failed", status)
+	}
+	c.note("ack %s in %d ms: %s", status, took.Milliseconds(), string(compact(first["result"]))+str(first["error"]))
+	s.mu.Lock()
+	s.commandID, s.commandAck = id, first
+	s.mu.Unlock()
+
+	_ = l.c.send(cmd) // the same id again
+	again, _, ok := waitAck(l, id, ackDeadline)
+	switch {
+	case !ok:
+		c.fail("no ack for the repeated id %s", id)
+	case str(again["status"]) != status || !sameJSON(again["result"], first["result"]) || str(again["error"]) != str(first["error"]):
+		c.fail("repeated id answered differently (%s vs %s): the command ran again", compact(mustJSON(again)), compact(mustJSON(first)))
+	default:
+		c.note("repeated id answered with the stored answer")
+	}
+
+	expID := newID("cmd_")
+	_ = l.c.send(map[string]any{"v": 1, "type": "command", "id": expID, "resource": resource, "command": name, "args": args, "ttl_ms": 0})
+	exp, _, ok := waitAck(l, expID, ackDeadline)
+	switch {
+	case !ok:
+		c.fail("no ack for the expired command (ttl_ms 0)")
+	case str(exp["status"]) != "failed" || str(exp["error"]) != "expired":
+		c.fail("expired command (ttl_ms 0) answered %s; want status failed, error expired", compact(mustJSON(exp)))
+	default:
+		c.note("expired command refused with error expired")
+	}
+}
+
+func mustJSON(m map[string]json.RawMessage) []byte {
+	b, _ := json.Marshal(m)
+	return b
+}
+
+func maxPerSecond(times []time.Time) int {
+	best := 0
+	j := 0
+	for i := range times {
+		for times[i].Sub(times[j]) >= time.Second {
+			j++
+		}
+		if i-j+1 > best {
+			best = i - j + 1
+		}
+	}
+	return best
+}
+
+func gapsNote(gaps []time.Duration) string {
+	var p []string
+	for _, g := range gaps {
+		p = append(p, fmt.Sprintf("%.2f s", g.Seconds()))
+	}
+	return strings.Join(p, ", ")
+}
+
+// checkBackoff checks retry gaps: never under 1 s, roughly doubling, never over 60 s.
+func checkBackoff(c *check, gaps []time.Duration) {
+	for i, g := range gaps {
+		min := time.Duration(float64(time.Second)*math.Pow(2, float64(i))) * 9 / 10
+		if min > 54*time.Second {
+			min = 27 * time.Second
+		}
+		if g < min {
+			c.fail("retry %d came after %.2f s; want at least %.1f s (exponential backoff from 1 s)", i+1, g.Seconds(), min.Seconds())
+		}
+		if g > 61*time.Second {
+			c.fail("retry %d came after %.2f s; the backoff is capped at 60 s", i+1, g.Seconds())
+		}
+	}
+}
+
+func run(cfg config) int {
+	ln, err := net.Listen("tcp", cfg.addr)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "listen:", err)
+		return 2
+	}
+	return newSession(cfg).execute(ln)
+}
+
+func newSession(cfg config) *session {
+	s := &session{cfg: cfg, start: time.Now(), eventKeys: map[string]bool{}, stateAt: map[string]time.Time{}, tokens: eventBurst}
+	titles := []string{"",
+		"Connects with the key in the header; a refused key is not retried fast",
+		"Sends hello with a capability document that passes validation",
+		"Answers every ping within 10 s for the whole soak",
+		"Acks a command within ttl_ms; replays a repeated id; refuses an expired command",
+		"Sends events with unique keys (duplicates are dropped by key)",
+		"Sends state that passes its state_schema",
+		"Reconnects with backoff and jitter after a drop; stops after close revoked",
+		"Stays within every limit under a burst test",
+		"Applies a desired state and reports it",
+		"Answers welcome.recheck from its remembered command ids",
+	}
+	for i := 1; i <= numChecks; i++ {
+		s.checks[i] = &check{title: titles[i]}
+	}
+	s.srv = &server{cfg: cfg, attempts: make(chan attempt, 64), conns: make(chan *conn, 4)}
+	return s
+}
+
+// execute serves on ln and runs the checks; it returns 0 when all of them pass.
+func (s *session) execute(ln net.Listener) (code int) {
+	cfg, srv := s.cfg, s.srv
+	httpSrv := &http.Server{Handler: srv}
+	scheme := "ws"
+	if cfg.tlsCert != "" {
+		scheme = "wss"
+	}
+	go func() {
+		var err error
+		if cfg.tlsCert != "" {
+			err = httpSrv.ServeTLS(ln, cfg.tlsCert, cfg.tlsKey)
+		} else {
+			err = httpSrv.Serve(ln)
+		}
+		if err != nil && err != http.ErrServerClosed {
+			fmt.Fprintln(os.Stderr, "server:", err)
+			os.Exit(2)
+		}
+	}()
+	defer httpSrv.Close()
+	fmt.Printf("Edge conformance server\n  URL: %s://%s%s\n  key: %s\n  soak %s, pings every %s\n\nStart the client now.\n\n",
+		scheme, ln.Addr(), cfg.path, cfg.key, cfg.soak, cfg.pingInterval)
+
+	defer func() {
+		if s.report() > 0 {
+			code = 1
+		}
+	}()
+
+	// 1. Key in the header; two refusals (401) must be retried with backoff, not in a tight loop.
+	c1 := s.checks[1]
+	srv.setPlan(401, 401)
+	var atts []attempt
+	for i := 0; i < 3; i++ {
+		wait := 70 * time.Second
+		if i == 0 {
+			wait = cfg.firstWait
+		}
+		a, ok := s.waitAttempt(wait)
+		if !ok {
+			c1.fail("connection attempt %d did not come within %s", i+1, wait)
+			return 1
+		}
+		s.logf("attempt %d: HTTP %d", i+1, a.status)
+		atts = append(atts, a)
+	}
+	for i, a := range atts {
+		if a.auth != "Bearer "+cfg.key {
+			c1.fail("attempt %d: Authorization header is %q, want \"Bearer <key>\"", i+1, redact(a.auth))
+		}
+		if strings.Contains(a.query, cfg.key) || strings.Contains(strings.ToLower(a.query), "key") || strings.Contains(strings.ToLower(a.query), "token") {
+			c1.fail("attempt %d: credentials in the query string (%q)", i+1, redact(a.query))
+		}
+	}
+	gaps1 := []time.Duration{atts[1].at.Sub(atts[0].at), atts[2].at.Sub(atts[1].at)}
+	checkBackoff(c1, gaps1)
+	c1.note("after two 401s the client retried after %s", gapsNote(gaps1))
+	if atts[2].status != 101 {
+		c1.fail("third attempt refused: the key does not match -key")
+		return 1
+	}
+	conn1, ok := s.waitConn(5 * time.Second)
+	if !ok {
+		c1.fail("WebSocket upgrade did not complete")
+		return 1
+	}
+	l := s.route(conn1)
+
+	// 2. hello and welcome.
+	if !s.greet(l, true, nil) {
+		return 1
+	}
+	s.mu.Lock()
+	s.tokensAt = time.Now()
+	s.mu.Unlock()
+	welcomeAt := time.Now()
+	stopPing := make(chan struct{})
+	go s.pinger(l, stopPing)
+
+	// 4. Commands.
+	s.checkCommands(l)
+
+	// 9. Desired state.
+	s.checkDesired(l)
+
+	// 5, 6, 8. Events, state and a burst: wait until seen or event-wait passes.
+	s.logf("waiting up to %s for an event, a state report and a burst of %d events (the example sketch bursts when you type b)", cfg.eventWait, cfg.burstMin)
+	deadline := time.Now().Add(cfg.eventWait)
+	for time.Now().Before(deadline) {
+		s.mu.Lock()
+		done := s.eventsOK > 0 && s.statesOK > 0 && maxPerSecond(s.eventTimes) >= cfg.burstMin
+		s.mu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	// 3. Soak: pings answered for the whole period.
+	if rest := cfg.soak - time.Since(welcomeAt); rest > 0 {
+		s.logf("soak: answering pings for another %s", rest.Round(time.Second))
+		select {
+		case <-time.After(rest):
+		case <-l.closed:
+			s.checks[3].fail("connection dropped during the soak")
+		}
+	}
+	close(stopPing)
+
+	// 7. Drop the connection; refuse twice with 503; the client must back off, then reconnect.
+	c7 := s.checks[7]
+	srv.setPlan(503, 503)
+	dropAt := time.Now()
+	conn1.kill()
+	s.logf("dropped the connection (no close frame); refusing the next two attempts with 503")
+	var times []time.Time
+	for i := 0; i < 3; i++ {
+		a, ok := s.waitAttempt(70 * time.Second)
+		if !ok {
+			c7.fail("reconnect attempt %d did not come within 70 s", i+1)
+			return 1
+		}
+		s.logf("reconnect attempt %d: HTTP %d", i+1, a.status)
+		times = append(times, a.at)
+	}
+	gaps7 := []time.Duration{times[0].Sub(dropAt), times[1].Sub(times[0]), times[2].Sub(times[1])}
+	checkBackoff(c7, gaps7)
+	c7.note("reconnect gaps after the drop: %s", gapsNote(gaps7))
+	if noJitter(append(gaps1, gaps7...)) {
+		c7.fail("every retry gap is a whole power of two seconds: no jitter")
+	}
+	conn2, ok := s.waitConn(5 * time.Second)
+	if !ok {
+		c7.fail("reconnect upgrade did not complete")
+		return 1
+	}
+	l2 := s.route(conn2)
+	// 10. The welcome after the reconnect asks about check 4's command (which the client must remember) and an id it
+	// never saw (which it must not answer).
+	s.mu.Lock()
+	cmdID, cmdAck := s.commandID, s.commandAck
+	s.mu.Unlock()
+	unknownID := newID("cmd_")
+	var recheck map[string]any
+	if cmdID != "" {
+		recheck = map[string]any{"recheck": []string{unknownID, cmdID}}
+	}
+	if !s.greet(l2, false, recheck) {
+		c7.fail("no valid hello after reconnecting")
+		return 1
+	}
+	s.checkRecheck(l2, cmdID, unknownID, cmdAck)
+	time.Sleep(1500 * time.Millisecond) // let the resent state arrive
+
+	// 7b. close revoked: the client must not come back.
+	srv.mu.Lock()
+	srv.revoked = true
+	srv.mu.Unlock()
+	_ = conn2.send(map[string]any{"v": 1, "type": "close", "reason": "revoked"})
+	time.Sleep(200 * time.Millisecond)
+	conn2.wmu.Lock()
+	_ = conn2.ws.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "revoked"))
+	conn2.wmu.Unlock()
+	_ = conn2.ws.Close()
+	revokedAt := time.Now()
+	s.logf("sent close revoked; watching for %s that the client stays away", cfg.revokeWait)
+	if a, ok := s.waitAttempt(cfg.revokeWait); ok {
+		c7.fail("client reconnected %.1f s after close revoked", a.at.Sub(revokedAt).Seconds())
+	} else {
+		c7.note("no attempt for %s after close revoked", cfg.revokeWait)
+	}
+	return 0
+}
+
+func noJitter(gaps []time.Duration) bool {
+	for _, g := range gaps {
+		ms := float64(g.Milliseconds())
+		k := math.Round(math.Log2(ms / 1000))
+		if math.Abs(ms-1000*math.Pow(2, k)) > 30 {
+			return false
+		}
+	}
+	return true
+}
+
+func redact(s string) string {
+	if len(s) > 16 {
+		return s[:16] + "…"
+	}
+	return s
+}
+
+func (s *session) report() int {
+	s.mu.Lock()
+	// 3: pings
+	c3 := s.checks[3]
+	if s.pings == 0 {
+		c3.fail("no ping was sent (the run ended early)")
+	} else {
+		c3.note("%d pings, %d pongs, %d missed, slowest pong %d ms", s.pings, s.pongs, s.missed, s.maxPong.Milliseconds())
+	}
+	// 5: events
+	c5 := s.checks[5]
+	if s.eventsOK == 0 {
+		c5.fail("no valid event received")
+	} else {
+		c5.note("%d events with unique keys, %d duplicate keys dropped", s.eventsOK, s.duplicates)
+	}
+	// 6: state
+	c6 := s.checks[6]
+	if s.statesOK == 0 {
+		c6.fail("no valid state received")
+	} else {
+		c6.note("%d state reports passed state_schema", s.statesOK)
+	}
+	// 8: limits and burst
+	c8 := s.checks[8]
+	burst := maxPerSecond(s.eventTimes)
+	if burst < s.cfg.burstMin {
+		c8.fail("no burst seen: at most %d events in one second (want %d or more, sent as fast as the client allows)", burst, s.cfg.burstMin)
+	} else if s.limitIssues == 0 {
+		c8.note("burst of %d events in one second, all within the limits", burst)
+	}
+	s.mu.Unlock()
+
+	fmt.Printf("\nEdge conformance results\n")
+	failed := 0
+	for i := 1; i <= numChecks; i++ {
+		c := s.checks[i]
+		res := "PASS"
+		if !c.ran {
+			res = "NOT RUN"
+			failed++
+		} else if c.failed {
+			res = "FAIL"
+			failed++
+		}
+		fmt.Printf("%2d. %-7s %s\n", i, res, c.title)
+		for _, n := range c.notes {
+			fmt.Printf("            %s\n", n)
+		}
+	}
+	if failed == 0 {
+		fmt.Printf("\nAll %d checks passed.\n", numChecks)
+	} else {
+		fmt.Printf("\n%d of %d checks did not pass.\n", failed, numChecks)
+	}
+	return failed
+}
+
+func (s *session) uncountPing() {
+	s.mu.Lock()
+	s.pings--
+	s.mu.Unlock()
+}
+
+// checkDesired (check 9) sends a desired frame for the first resource with a state_schema property and waits for a
+// state report that carries the desired value. The value differs from the last reported one where it can (a boolean
+// is flipped), so a report sent for another reason does not pass by chance.
+func (s *session) checkDesired(l *live) {
+	c := s.checks[9]
+	var r *resourceDoc
+	var prop string
+	var propSchema map[string]any
+	for i := range s.doc.Resources {
+		cand := &s.doc.Resources[i]
+		if cand.compiledState == nil || s.accepted[cand.Key] == nil {
+			continue
+		}
+		var schema map[string]any
+		_ = json.Unmarshal(cand.StateSchema, &schema)
+		props, _ := schema["properties"].(map[string]any)
+		for _, k := range sortedKeys(props) {
+			if ps, ok := props[k].(map[string]any); ok {
+				r, prop, propSchema = cand, k, ps
+				break
+			}
+		}
+		if r != nil {
+			break
+		}
+	}
+	if r == nil {
+		c.note("skipped: no accepted resource declares a state_schema with properties")
+		return
+	}
+	value := synth(propSchema, 0)
+	s.mu.Lock()
+	for i := len(s.states) - 1; i >= 0; i-- {
+		if s.states[i].resource != r.Key {
+			continue
+		}
+		var last map[string]any
+		if json.Unmarshal(s.states[i].state, &last) == nil {
+			if b, ok := last[prop].(bool); ok {
+				value = !b
+			}
+		}
+		break
+	}
+	s.mu.Unlock()
+	desired := map[string]any{prop: value}
+	raw, _ := json.Marshal(desired)
+	if err := validate(r.compiledState, raw); err != nil {
+		c.note("skipped: cannot build a valid desired state for %s.%s (%v)", r.Key, prop, err)
+		return
+	}
+	sentAt := time.Now()
+	s.logf("desired %s %s", r.Key, raw)
+	if err := l.c.send(map[string]any{"v": 1, "type": "desired", "resource": r.Key, "state": json.RawMessage(raw)}); err != nil {
+		c.fail("could not send the desired frame: %v", err)
+		return
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		s.mu.Lock()
+		for _, st := range s.states {
+			if st.resource != r.Key || st.at.Before(sentAt) {
+				continue
+			}
+			var got map[string]any
+			if json.Unmarshal(st.state, &got) == nil && reflect.DeepEqual(got[prop], value) {
+				s.mu.Unlock()
+				c.note("desired %s %s applied; state reported %d ms later: %s", r.Key, raw, st.at.Sub(sentAt).Milliseconds(), compact(st.state))
+				return
+			}
+		}
+		s.mu.Unlock()
+		select {
+		case <-l.closed:
+			c.fail("connection closed while waiting for the state after a desired frame")
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	c.fail("no state with %s = %v within 10 s of the desired frame %s (apply it, then report the state)", prop, value, raw)
+}
+
+// checkRecheck (check 10): the welcome after a reconnect listed check 4's command and an id the client never saw;
+// the client must answer the first with the same ack as before (without running it again) and not answer the other.
+func (s *session) checkRecheck(l *live, cmdID, unknownID string, first map[string]json.RawMessage) {
+	c := s.checks[10]
+	if cmdID == "" {
+		c.fail("not run: check 4 sent no command")
+		return
+	}
+	got, took, ok := waitAck(l, cmdID, 5*time.Second)
+	switch {
+	case !ok:
+		c.fail("no ack for rechecked command %s within 5 s of welcome", cmdID)
+	case str(got["status"]) != str(first["status"]) || !sameJSON(got["result"], first["result"]) || str(got["error"]) != str(first["error"]):
+		c.fail("rechecked %s answered %s; first answer was %s", cmdID, compact(mustJSON(got)), compact(mustJSON(first)))
+	default:
+		c.note("rechecked command answered from memory in %d ms", took.Milliseconds())
+	}
+	if extra, _, ok := waitAck(l, unknownID, 1500*time.Millisecond); ok {
+		c.fail("answered a rechecked id it never saw: %s", compact(mustJSON(extra)))
+	} else {
+		c.note("an id it never saw was left unanswered (it stays unknown in the cloud)")
+	}
+}

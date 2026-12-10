@@ -1,0 +1,226 @@
+// AgentRuntime Edge device library - protocol core.
+// SPDX-License-Identifier: MIT
+//
+// Board-independent implementation of the Edge device protocol (version 1): capability document, hello/welcome,
+// ping/pong, commands with ack, a dedup window of 32 command ids per resource, ttl_ms, events with keys, state,
+// desired state (applied, then reported), answers to welcome.recheck from the dedup window, close handling,
+// reconnect with exponential backoff and jitter, and the message limits. All network access goes
+// through an EdgeTransport.
+#pragma once
+
+#include <ArduinoJson.h>
+
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "EdgeTransport.h"
+
+namespace EdgeProtocol {
+
+// Protocol constants. Ports of this library must keep these values.
+static const int kProtocolVersion = 1;
+static const size_t kMaxFrameBytes = 64 * 1024;          // per frame, both directions
+static const size_t kMaxDocumentBytes = 128 * 1024;      // capability document
+static const size_t kMaxSchemaBytes = 16 * 1024;         // each JSON schema
+static const size_t kMaxResources = 32;
+static const size_t kMaxCommands = 32;                   // per resource
+static const size_t kMaxEvents = 32;                     // per resource
+static const uint8_t kJsonNestingLimit = 32;
+static const size_t kDedupWindow = 32;                   // command ids remembered per resource
+static const uint32_t kEventRatePerSecond = 10;
+static const uint32_t kEventBurst = 50;
+static const uint32_t kStateIntervalMs = 1000;           // per resource
+static const uint32_t kBackoffMinMs = 1000;
+static const uint32_t kBackoffMaxMs = 60000;
+static const uint32_t kIdleTimeoutMs = 90000;            // no frame from the server (3 missed pings)
+static const uint32_t kConnectTimeoutMs = 30000;         // handshake not finished
+static const size_t kMaxQueuedCommands = 16;
+
+// Reconnect delay before attempt n+1 after n consecutive failures (n >= 0): a random value in [cap/2, cap] with
+// cap = min(60 s, 2^(n+1) s). So 1-2 s, 2-4 s, 4-8 s, 8-16 s, 16-32 s, then 30-60 s. `random` is any 32-bit value.
+uint32_t backoffDelayMs(uint8_t failures, uint32_t random);
+
+// True when `name` matches ^[a-z][a-z0-9_]{0,62}$ (resource keys, command names, event names).
+bool validName(const char* name);
+
+}  // namespace EdgeProtocol
+
+enum class EdgeStatus {
+  Connecting,           // a connection attempt started
+  Connected,            // socket open, hello sent, waiting for welcome
+  Ready,                // welcome received; commands, events and state flow
+  Disconnected,         // the connection dropped; a reconnect is scheduled
+  Unauthorized,         // the server refused the key (HTTP 401); retried with backoff
+  Unavailable,          // the server could not check the key (HTTP 503); retried with backoff
+  Revoked,              // close "revoked": stopped until setKey() changes the key
+  InvalidCapabilities,  // the declarations break the capability rules; not connecting (see lastError())
+  ServerError,          // the server sent an error frame (detail: code)
+};
+
+const char* edgeStatusName(EdgeStatus s);
+
+// Command handler: read `args`, do the work, fill `result`, return true. To fail, return false and set
+// result["error"] to a short message.
+typedef std::function<bool(JsonObject args, JsonObject result)> EdgeCommandHandler;
+
+// Desired-state handler: the cloud wants the keys in `desired` set (only those; a desired state may name some of the
+// state's keys). Apply them, then return true. To report the device's own reading afterwards, fill `state`; left
+// empty, the library reports the last reported state with the desired keys merged in. Return false when the state
+// could not be applied (a filled `state` is still reported, so the cloud sees what the device really has).
+typedef std::function<bool(JsonObject desired, JsonObject state)> EdgeDesiredHandler;
+
+class EdgeClient;
+
+class EdgeResource {
+ public:
+  // Declare a command. `inputSchema` is a JSON Schema (draft 2020-12) object as a string; `actionClass` is
+  // "read_only", "undoable" or "final" (nullptr means final, the strictest).
+  EdgeResource& command(const char* name, const char* inputSchema, const char* actionClass, EdgeCommandHandler handler,
+                        const char* description = nullptr);
+  // Declare an event. `payloadSchema` defaults to {"type":"object"}.
+  EdgeResource& event(const char* name, const char* payloadSchema = nullptr, const char* description = nullptr);
+  // Declare the state schema (a JSON Schema object as a string).
+  EdgeResource& state(const char* stateSchema);
+  // Handle the desired state set in the cloud (a workflow, an agent or the Console). It is called from loop() after
+  // each desired frame (sent after every welcome and on every change); the library then reports the state. Make it
+  // idempotent: the same desired state arrives again after every reconnect.
+  EdgeResource& onDesired(EdgeDesiredHandler handler);
+
+  // Send an event. `key` must be unique per event; nullptr makes one (boot id + counter). Returns false when the
+  // event was not sent: not connected, resource not accepted, event not declared, over the rate limit (10/s, burst
+  // 50) or over 64 KB. EdgeClient::lastError() says which.
+  bool emit(const char* event, JsonVariantConst payload, const char* key = nullptr);
+  bool emit(const char* event) { return emit(event, JsonVariantConst(), nullptr); }
+  bool emitJson(const char* event, const char* payloadJson, const char* key = nullptr);
+
+  // Report the current state. The latest state is kept and sent at most once a second, and again after every
+  // reconnect. Returns false when the state is not a JSON object or is over 64 KB.
+  bool report(JsonVariantConst state);
+  bool reportJson(const char* stateJson);
+
+  const char* key() const { return _key.c_str(); }
+
+ private:
+  friend class EdgeClient;
+  struct Command {
+    std::string name, description, cls, schema;
+    EdgeCommandHandler handler;
+  };
+  struct Event {
+    std::string name, description, schema;
+  };
+  struct Answer {
+    std::string id, frame;
+  };
+
+  EdgeResource(EdgeClient* client, const char* key, const char* name);
+  const Command* findCommand(const char* name) const;
+  bool hasEvent(const char* name) const;
+  const std::string* findAnswer(const char* id) const;
+  void storeAnswer(const char* id, const std::string& frame);
+
+  EdgeClient* _client;
+  std::string _key, _name, _stateSchema;
+  std::vector<Command> _commands;
+  std::vector<Event> _events;
+  Answer _answers[EdgeProtocol::kDedupWindow];
+  size_t _answerNext = 0;
+  EdgeDesiredHandler _onDesired;
+  std::string _desired;          // latest desired state (JSON) not yet applied
+  bool _desiredPending = false;
+  std::string _state;          // latest reported state (JSON), "" if none
+  bool _statePending = false;  // not yet sent on the current connection
+  bool _stateEverSent = false;
+  uint32_t _stateSentAt = 0;
+};
+
+class EdgeClient {
+ public:
+  explicit EdgeClient(EdgeTransport& transport);
+  ~EdgeClient();
+
+  // Start. The key is copied. Connects at once (from loop()), then keeps the connection.
+  bool begin(const char* key, const char* host = "router.agentruntime.io", uint16_t port = 443,
+             const char* path = "/v1/edge/connect");
+  // Stop and close the connection.
+  void end();
+  // Change the key (for example after a rotation). Resumes after a "revoked" close only when the key differs.
+  void setKey(const char* key);
+  void setFirmwareVersion(const char* fw) { _fw = fw ? fw : ""; }
+
+  // Declare a device resource. Declare everything before the first loop(); the capability document is sent in hello.
+  EdgeResource& device(const char* key, const char* name = nullptr);
+  EdgeResource* find(const char* key);
+
+  // Call often from loop(): network, reconnects, commands, state.
+  void loop();
+
+  bool ready() const { return _phase == Phase::Ready; }
+  bool stopped() const { return _phase == Phase::Revoked || _phase == Phase::Invalid; }
+  // True when the last welcome accepted the resource (and, if given, the command).
+  bool accepted(const char* resourceKey, const char* command = nullptr) const;
+  bool pending(const char* resourceKey, const char* command = nullptr) const;
+  const char* lastError() const { return _lastError.c_str(); }
+  const char* endpointId() const { return _endpointId.c_str(); }
+
+  void onStatus(std::function<void(EdgeStatus, const char* detail)> cb) { _onStatus = cb; }
+  void setLogger(void (*log)(const char* line)) { _log = log; }
+
+  // The capability document built from the declarations, and its validation ("" when valid).
+  std::string capabilityDocument() const;
+  std::string validate() const;
+
+  // Introspection for tests and diagnostics.
+  uint32_t retryDelayMs() const { return _waitMs; }
+  uint8_t failures() const { return _failures; }
+  // Rechecked command ids answered from the dedup window since begin().
+  uint32_t rechecksAnswered() const { return _rechecksAnswered; }
+  size_t eventTokens();
+
+ private:
+  friend class EdgeResource;
+  enum class Phase { Idle, Waiting, Connecting, Hello, Ready, Revoked, Invalid };
+  struct Queued {
+    std::string frame;
+    uint32_t receivedAt;
+  };
+
+  static void textThunk(void* ctx, const char* data, size_t len);
+  static void disconnectThunk(void* ctx, int httpStatus);
+  void handleText(const char* data, size_t len);
+  void handleDisconnect(int httpStatus);
+  void handleCommand(const Queued& q);
+  void applyDesired();
+  void answerRecheck(JsonArrayConst ids);
+  void startAttempt();
+  void scheduleRetry();
+  void dropConnection();
+  bool send(JsonDocument& doc);
+  bool sendRaw(const std::string& frame);
+  void flushStates(bool force);
+  bool takeEventToken();
+  std::string makeEventKey();
+  void status(EdgeStatus s, const char* detail = "");
+  void log(const char* fmt, ...);
+  void setError(const char* e) { _lastError = e; }
+
+  EdgeTransport& _t;
+  std::vector<EdgeResource*> _resources;
+  std::string _key, _auth, _host, _path, _fw, _revokedKey, _lastError, _endpointId, _bootId;
+  uint16_t _port = 443;
+  Phase _phase = Phase::Idle;
+  uint32_t _phaseAt = 0;      // when the current phase started
+  uint32_t _waitMs = 0;       // Waiting: delay before the next attempt
+  uint8_t _failures = 0;      // consecutive failed connections since the last welcome
+  uint32_t _lastRx = 0;
+  std::string _closeReason;   // reason of the last close frame on this connection
+  std::vector<Queued> _queue;
+  JsonDocument _accepted, _pending;
+  uint32_t _tokens = EdgeProtocol::kEventBurst * 1000;  // milli-tokens
+  uint32_t _tokensAt = 0;
+  uint32_t _eventCounter = 0;
+  uint32_t _rechecksAnswered = 0;
+  std::function<void(EdgeStatus, const char*)> _onStatus;
+  void (*_log)(const char*) = nullptr;
+};

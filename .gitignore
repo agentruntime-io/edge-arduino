@@ -1,0 +1,7 @@
+build/
+*.exe
+*.o
+.pio/
+conformance/edge-conformance
+conformance/edge-conformance.exe
+examples/*/build/

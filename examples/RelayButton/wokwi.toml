@@ -1,0 +1,7 @@
+# Wokwi simulator project for the RelayButton example (Wokwi for VS Code or wokwi-cli).
+# Build first, from the repository root:
+#   arduino-cli compile --fqbn esp32:esp32:esp32 --library . --output-dir examples/RelayButton/build examples/RelayButton
+[wokwi]
+version = 1
+firmware = "build/RelayButton.ino.merged.bin"
+elf = "build/RelayButton.ino.elf"
