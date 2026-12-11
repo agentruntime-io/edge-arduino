@@ -14,6 +14,7 @@ FILTER="${1:-}"
 # FQBN | sketch
 BOARDS=(
   "esp32:esp32:esp32|examples/RelayButton"
+  "esp32:esp32:esp32|examples/ProvisionedRelay"
   "rp2040:rp2040:rpipicow|examples/PicoWRelayButton"
   "rp2040:rp2040:rpipico2w|examples/PicoWRelayButton"
   "rp2040:rp2040:rpipico2w:arch=riscv|examples/PicoWRelayButton"
@@ -24,7 +25,7 @@ for entry in "${BOARDS[@]}"; do
   fqbn="${entry%%|*}"
   sketch="${entry##*|}"
   [ -n "$FILTER" ] && [[ "$fqbn" != *"$FILTER"* ]] && continue
-  out="$ROOT/build/compile/${fqbn//[:=]/_}"
+  out="$ROOT/build/compile/${fqbn//[:=]/_}_$(basename "$sketch")"
   mkdir -p "$out"
   echo "== $fqbn  $sketch"
   if "${CLI[@]}" compile --fqbn "$fqbn" --library "$ROOT" --build-path "$out" --warnings default \

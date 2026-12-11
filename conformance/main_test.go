@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -142,5 +143,46 @@ func TestBadClientFails(t *testing.T) {
 	}
 	if !s.checks[2].failed {
 		t.Errorf("check 2 passed for an invalid document")
+	}
+}
+
+func TestProvisionRoute(t *testing.T) {
+	cfg := config{key: "are_ep_conformance_localtest", endpointID: "ep_conformance", path: "/v1/edge/connect",
+		provisioningKey: "arp_pk_conformance_localtest"}
+	s := newSession(cfg)
+	srv := httptest.NewServer(s.srv)
+	defer srv.Close()
+	post := func(auth, body string) (int, map[string]any) {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+provisionPath, strings.NewReader(body))
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	if code, out := post("Bearer nope", `{"hardware_id":"AA"}`); code != 401 || out["error"] != "invalid_provisioning_key" {
+		t.Fatalf("bad key: %d %v", code, out)
+	}
+	if code, out := post("Bearer arp_pk_conformance_localtest", `{"hardware_id":"a b"}`); code != 400 || out["error"] != "invalid_hardware_id" {
+		t.Fatalf("bad hardware id: %d %v", code, out)
+	}
+	code, out := post("Bearer arp_pk_conformance_localtest", `{"hardware_id":"AA:BB","fw":"1","lib":"x"}`)
+	if code != 201 || out["key"] != cfg.key || out["endpoint_id"] != cfg.endpointID || out["status"] != "active" {
+		t.Fatalf("provision: %d %v", code, out)
+	}
+	s.srv.mu.Lock()
+	s.srv.connected = true
+	s.srv.mu.Unlock()
+	if code, out := post("Bearer arp_pk_conformance_localtest", `{"hardware_id":"AA:BB"}`); code != 409 || out["error"] != "already_provisioned" {
+		t.Fatalf("after connect: %d %v", code, out)
+	}
+	if got := s.provisionReport(); got != 0 {
+		t.Fatalf("one good provision reported as a failure")
 	}
 }

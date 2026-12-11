@@ -91,6 +91,42 @@ returns the device's answer; a device trigger on `button_pressed` starts a workf
 Make physical commands idempotent (set on or off, never toggle): if the connection drops after a command is sent,
 the platform cannot know whether it ran, and a retry must be harmless.
 
+## Many boards: provisioning
+
+To set up a batch of boards with one firmware image, create a **provisioning key** in the Console (Devices →
+Provisioning) and flash that same key into every board:
+
+```cpp
+#define PROVISIONING_KEY "arp_pk_…"           // the same in every board of the batch
+AgentRuntimeEdge edge;
+
+void setup() {
+  // connect Wi-Fi first
+  edge.beginProvisioned(PROVISIONING_KEY);   // instead of edge.begin(EDGE_KEY)
+  // declare devices as usual
+}
+```
+
+On first boot the board sends the provisioning key and its hardware id (its factory MAC, `AA:BB:CC:DD:EE:FF`) to
+`POST https://router.agentruntime.io/v1/edge/provision` and gets **its own endpoint key**, which it stores in NVS before
+connecting with it. Every later boot uses the stored key; the provisioning key is never sent on the WebSocket and never
+used again on that board.
+
+- The provisioning key can only create endpoints, inside its use limit and expiry, with the project, tags and name
+  pattern set on it. Revoke it in the Console when a batch is done or if it leaked; boards already set up keep working.
+- With approval mode `admin`, a new board waits (`EdgeStatus::EnrollmentPending`) until an admin approves it in the
+  Console; it retries with backoff and connects once approved.
+- A board that provisions again with the same hardware id after it has connected is refused (`already_provisioned`)
+  unless an admin pressed "Allow re-provisioning" on its endpoint (24 h, for factory resets). Refusals
+  (`EdgeStatus::ProvisioningRefused`, detail = the code) are retried every 2.5 to 5 minutes.
+- `edge.forgetStoredKey()` erases the stored key (factory reset).
+- Other boards: `EdgeClient::beginProvisioned(provisioningKey, hardwareId, store, http)` with your own `EdgeKeyStore`
+  (flash, EEPROM, file) and `EdgeHttpClient` (one HTTPS POST).
+
+**Hardening.** NVS is plain flash: anyone holding the board can read the endpoint key out. For production fleets turn
+on ESP32 flash encryption with NVS encryption, and use the provisioning key's hardware-id allowlist or `admin` mode for
+sensitive fleets. A stolen board is handled by revoking its endpoint.
+
 ## API
 
 | Call | |
@@ -106,7 +142,9 @@ the platform cannot know whether it ran, and a retry must be harmless.
 | `edge.loop()` | Call often |
 | `edge.ready()`, `edge.stopped()`, `edge.accepted(resource, command)`, `edge.pending(…)` | Connection and approval state |
 | `edge.onStatus(cb)`, `edge.setLogger(fn)`, `edge.lastError()` | Diagnostics |
-| `edge.setKey(key)`, `edge.setFirmwareVersion(fw)`, `edge.end()` | |
+| `edge.beginProvisioned(provisioningKey, host, port)` (ESP32) | Use the key stored in NVS, else trade the provisioning key for one once (see above) |
+| `edge.forgetStoredKey()`, `edge.hasKey()`, `edge.enrollmentPending()` | Provisioning state |
+| `edge.setKey(key)`, `edge.setFirmwareVersion(fw)`, `edge.end()` | With a key store, `setKey()` also stores the key |
 | `edge.transport().useTls(false)`, `edge.transport().setCACert(pem)` | Adapter options, ESP32 and Pico (plain `ws://` only for the local test server) |
 | `edge.transport().setNtpServers(a, b)`, `setNtpTimeoutMs(ms)`, `clockSource()` | Pico adapter: clock before TLS (`clockSourceName()` gives `ntp`, `build_time`, `already_set`) |
 
@@ -140,6 +178,10 @@ Point the client at `ws://<your computer>:8787/v1/edge/connect` with key `are_ep
 sketch: uncomment `EDGE_TEST_SERVER`). That key is a fixed test value for the local server only; it is not an
 AgentRuntime key and works nowhere else. When asked for a burst, type `b` in the serial monitor. To run it against the
 host build of this library: `scripts/run-conformance.sh`.
+
+The server also answers `POST /v1/edge/provision` for provisioning key `arp_pk_conformance_localtest` (`-provisioning-key`)
+with the test endpoint key, and reports an optional check `P` when the client provisions: it must trade the key once,
+then connect with the stored key. `PROVISION=1 scripts/run-conformance.sh` runs the host build that way.
 
 ## Tests
 

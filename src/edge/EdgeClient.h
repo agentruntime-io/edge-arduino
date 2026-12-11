@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 
+#include "EdgeHttpClient.h"
+#include "EdgeKeyStore.h"
 #include "EdgeTransport.h"
 
 // Largest frame this build sends or accepts. The protocol allows 64 KB; boards with little RAM build with a lower cap
@@ -51,6 +53,11 @@ static const uint32_t kBackoffMaxMs = 60000;
 static const uint32_t kIdleTimeoutMs = 90000;            // no frame from the server (3 missed pings)
 static const uint32_t kConnectTimeoutMs = 30000;         // handshake not finished
 static const size_t kMaxQueuedCommands = 16;
+// Provisioning: after a definite refusal (bad or used-up key, hardware id not allowed, already provisioned) the next
+// try waits 2.5 to 5 minutes; after 429 at least 60 s.
+static const uint32_t kProvisionRefusedRetryMs = 300000;
+static const uint32_t kProvisionRateLimitedMs = 60000;
+static const size_t kMaxHardwareIdBytes = 64;
 
 // Reconnect delay before attempt n+1 after n consecutive failures (n >= 0): a random value in [cap/2, cap] with
 // cap = min(60 s, 2^(n+1) s). So 1-2 s, 2-4 s, 4-8 s, 8-16 s, 16-32 s, then 30-60 s. `random` is any 32-bit value.
@@ -71,6 +78,10 @@ enum class EdgeStatus {
   Revoked,              // close "revoked": stopped until setKey() changes the key
   InvalidCapabilities,  // the declarations break the capability rules; not connecting (see lastError())
   ServerError,          // the server sent an error frame (detail: code)
+  Provisioning,         // asking for this board's own key with the provisioning key (beginProvisioned)
+  Provisioned,          // got the key and stored it (detail: endpoint id); connecting next
+  ProvisioningRefused,  // the provisioning key was refused (detail: code, for example already_provisioned); retried slowly
+  EnrollmentPending,    // provisioned in "admin" mode: waiting until an admin approves the board; retried with backoff
 };
 
 const char* edgeStatusName(EdgeStatus s);
@@ -160,7 +171,23 @@ class EdgeClient {
              const char* path = "/v1/edge/connect");
   // Stop and close the connection.
   void end();
-  // Change the key (for example after a rotation). Resumes after a "revoked" close only when the key differs.
+  // Start with provisioning (one key flashed into a batch of boards). The key kept in `store` is used when there is
+  // one; otherwise the provisioning key and `hardwareId` (1-64 characters [A-Za-z0-9:_-], unique per board) are traded
+  // once for this board's own endpoint key (POST https://host/v1/edge/provision), which is stored before connecting.
+  // The provisioning key is never sent on the WebSocket. `store` and `http` must outlive the client.
+  bool beginProvisioned(const char* provisioningKey, const char* hardwareId, EdgeKeyStore& store, EdgeHttpClient& http,
+                        const char* host = "router.agentruntime.io", uint16_t port = 443,
+                        const char* path = "/v1/edge/connect", const char* provisionPath = "/v1/edge/provision");
+  // Forget the stored keys (factory reset). The next beginProvisioned() provisions again; the platform answers
+  // already_provisioned until an admin allows re-provisioning of this board.
+  bool forgetStoredKey();
+  // True when the client has an endpoint key (given to begin(), stored, or just provisioned).
+  bool hasKey() const { return !_key.empty(); }
+  // True after a provisioning answer said "pending", until the first welcome.
+  bool enrollmentPending() const { return _enrollmentPending; }
+
+  // Change the key (for example after a rotation). Resumes after a "revoked" close only when the key differs. With a
+  // key store (beginProvisioned), the key is also stored.
   void setKey(const char* key);
   void setFirmwareVersion(const char* fw) { _fw = fw ? fw : ""; }
 
@@ -209,6 +236,8 @@ class EdgeClient {
   void applyDesired();
   void answerRecheck(JsonArrayConst ids);
   void startAttempt();
+  void provisionAttempt();
+  void waitBeforeProvisioning(uint32_t minMs, uint32_t capMs);
   void scheduleRetry();
   void dropConnection();
   bool send(JsonDocument& doc);
@@ -236,6 +265,12 @@ class EdgeClient {
   uint32_t _tokensAt = 0;
   uint32_t _eventCounter = 0;
   uint32_t _rechecksAnswered = 0;
+  // Provisioning (beginProvisioned).
+  EdgeKeyStore* _store = nullptr;
+  EdgeHttpClient* _http = nullptr;
+  std::string _provisioningKey, _hardwareId, _provisionPath;
+  bool _needProvision = false;      // no endpoint key yet: the next attempt provisions instead of connecting
+  bool _enrollmentPending = false;  // provisioned as "pending": refused connects mean "not approved yet"
   std::function<void(EdgeStatus, const char*)> _onStatus;
   void (*_log)(const char*) = nullptr;
 };

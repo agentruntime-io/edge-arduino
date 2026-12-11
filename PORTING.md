@@ -179,6 +179,29 @@ Error codes the library puts in `ack.error`: `expired`, `unknown_resource`, `unk
 not an object), `busy` (more than 16 commands waiting), `result_too_large`, `failed` (handler returned false without
 a message), or the handler's own message.
 
+### Provisioning (optional)
+
+A device flashed with a provisioning key (`arp_…`, one key for a whole batch) gets its own endpoint key once, over
+HTTPS on the same host and CA, before it opens the WebSocket:
+
+```
+POST /v1/edge/provision
+Authorization: Bearer arp_<key id>_<64 hex>
+Content-Type: application/json
+
+{"hardware_id": "AA:BB:CC:DD:EE:01", "fw": "pump-1.0", "lib": "my-port/0.1"}
+```
+
+`hardware_id` is 1-64 characters `[A-Za-z0-9:_-]`, stable for the board (a factory MAC or serial), not a secret.
+`201` (new endpoint) or `200` (a new key for an endpoint that never connected, or after an admin allowed
+re-provisioning) answers `{"endpoint_id","key":"are_…","status":"active"|"pending","name"}`. Store the key so it
+survives a power cut **before** using it, then connect with it; never send the provisioning key again from that board.
+Refusals: `400 invalid_hardware_id`, `401 invalid_provisioning_key` (unknown, revoked or expired, one answer),
+`403 hardware_not_allowed`, `403 quota_exhausted`, `409 already_provisioned`: retry after minutes, not seconds;
+`429 rate_limited` (wait at least 60 s) and `503`: back off as for a connect. With `status` `pending`, the connect is
+refused until an admin approves the board; keep retrying with backoff. Keep two key slots (current and next) if you
+want to support key rotation later.
+
 ## 4. Conformance checklist
 
 A client is compatible when it passes all of these against the conformance server:

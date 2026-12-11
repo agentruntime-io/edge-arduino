@@ -1,6 +1,8 @@
 // The demo device (relay + button + state) on the desktop, using the real protocol core over HostWsTransport.
 // It runs against the conformance server:
 //   build/host_client --host 127.0.0.1 --port 8787 --key are_ep_conformance_localtest
+// or, provisioning itself first (the key is kept in --key-file across runs, like NVS across boots):
+//   build/host_client --provision arp_pk_conformance_localtest --hardware-id AA:BB:CC:DD:EE:01 --key-file build/edge.key
 // After every welcome it reports its state and presses the button once; it applies a desired relay state; after the
 // first welcome it also sends a burst of 100 events (the core lets 50 through, then 10 per second). It exits after a "revoked" close, or after
 // --seconds.
@@ -12,11 +14,13 @@
 #include <string>
 #include <thread>
 
+#include "HostHttpClient.h"
 #include "HostWsTransport.h"
 #include "edge/EdgeClient.h"
 
 int main(int argc, char** argv) {
   std::string host = "127.0.0.1", key = "are_ep_conformance_localtest";
+  std::string provisionKey, hardwareId = "AA:BB:CC:DD:EE:01", keyFile = "build/edge.key";
   int port = 8787, seconds = 4000;
   bool burst = true;
   for (int i = 1; i < argc; ++i) {
@@ -26,6 +30,9 @@ int main(int argc, char** argv) {
     else if (a == "--key" && i + 1 < argc) key = argv[++i];
     else if (a == "--seconds" && i + 1 < argc) seconds = atoi(argv[++i]);
     else if (a == "--no-burst") burst = false;
+    else if (a == "--provision" && i + 1 < argc) provisionKey = argv[++i];
+    else if (a == "--hardware-id" && i + 1 < argc) hardwareId = argv[++i];
+    else if (a == "--key-file" && i + 1 < argc) keyFile = argv[++i];
   }
 
   HostWsTransport transport;
@@ -60,7 +67,13 @@ int main(int argc, char** argv) {
     printf("[client] status %s %s\n", edgeStatusName(s), d);
     if (s == EdgeStatus::Ready) welcomed = true;
   });
-  edge.begin(key.c_str(), host.c_str(), (uint16_t)port);
+  HostHttpClient http;
+  HostFileKeyStore store(keyFile);
+  if (!provisionKey.empty()) {
+    edge.beginProvisioned(provisionKey.c_str(), hardwareId.c_str(), store, http, host.c_str(), (uint16_t)port);
+  } else {
+    edge.begin(key.c_str(), host.c_str(), (uint16_t)port);
+  }
 
   auto start = std::chrono::steady_clock::now();
   while (!edge.stopped()) {
