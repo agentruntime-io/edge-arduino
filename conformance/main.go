@@ -49,7 +49,9 @@ type config struct {
 	command, args               string
 	tlsCert, tlsKey             string
 	provisioningKey             string
-	ota                         bool // run the over-the-air update checks (ota.go) instead of the checklist
+	ota                         bool   // run the over-the-air update checks (ota.go) instead of the checklist
+	mqtt                        bool   // serve MQTT over WebSocket at mqttPath (mqtt.go) instead of the WebSocket path
+	mqttTCP                     string // -mqtt: also a plain MQTT TCP listener on this address (host test client)
 }
 
 func main() {
@@ -72,6 +74,9 @@ func main() {
 	flag.StringVar(&cfg.provisioningKey, "provisioning-key", "arp_pk_conformance_localtest",
 		"the only provisioning key accepted at POST /v1/edge/provision (it answers -key)")
 	flag.BoolVar(&cfg.ota, "ota", false, "run the over-the-air update checks (ota.go) instead of the checklist")
+	flag.BoolVar(&cfg.mqtt, "mqtt", false, "serve the protocol over MQTT (MQTT over WebSocket at "+mqttPath+", Edge Phase 4): "+
+		"client id = endpoint id, password = -key; MQTT keepalive replaces ping frames")
+	flag.StringVar(&cfg.mqttTCP, "mqtt-tcp", "", "with -mqtt: also listen for plain MQTT over TCP on this address (for example 127.0.0.1:8788)")
 	flag.Parse()
 	if *quick {
 		set := map[string]bool{}
@@ -112,6 +117,9 @@ type conn struct {
 	ws     *websocket.Conn
 	wmu    sync.Mutex
 	frames chan inFrame
+	// MQTT connections (mqtt.go) have no ws: they send and drop through these.
+	sendFn func([]byte) error
+	killFn func()
 }
 
 func (c *conn) send(v any) error {
@@ -119,13 +127,35 @@ func (c *conn) send(v any) error {
 	if err != nil {
 		return err
 	}
+	if c.sendFn != nil {
+		return c.sendFn(b)
+	}
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 	return c.ws.WriteMessage(websocket.TextMessage, b)
 }
 
 // kill drops the TCP connection without a close frame, like a crashed or redeployed server.
-func (c *conn) kill() { _ = c.ws.UnderlyingConn().Close() }
+func (c *conn) kill() {
+	if c.killFn != nil {
+		c.killFn()
+		return
+	}
+	_ = c.ws.UnderlyingConn().Close()
+}
+
+// closeRevoked ends the connection after the close frame: a WebSocket close 1000 "revoked", or (MQTT) dropping the
+// client.
+func (c *conn) closeRevoked() {
+	if c.ws == nil {
+		c.kill()
+		return
+	}
+	c.wmu.Lock()
+	_ = c.ws.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "revoked"))
+	c.wmu.Unlock()
+	_ = c.ws.Close()
+}
 
 func (c *conn) readLoop() {
 	defer close(c.frames)
@@ -158,6 +188,8 @@ type server struct {
 	conns      chan *conn
 	upgrader   websocket.Upgrader
 	fw         *firmwareServer // -ota: the signed image served at /v1/edge/firmware/{id}
+	mqtt       *mqttBroker     // -mqtt: the embedded broker behind mqttPath (mqtt.go)
+	mqttNotes  []string        // -mqtt: topics and flags the router would drop the client for
 }
 
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -169,11 +201,33 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serveFirmware(w, r)
 		return
 	}
-	if r.URL.Path != s.cfg.path {
+	if s.cfg.mqtt && r.URL.Path == mqttPath && s.mqtt != nil {
+		s.mqtt.ServeHTTP(w, r)
+		return
+	}
+	if r.URL.Path != s.cfg.path || s.cfg.mqtt {
 		http.NotFound(w, r)
 		return
 	}
-	a := attempt{at: time.Now(), auth: r.Header.Get("Authorization"), query: r.URL.RawQuery, status: 101}
+	a := s.decide(attempt{at: time.Now(), auth: r.Header.Get("Authorization"), query: r.URL.RawQuery, status: 101})
+	if a.status != 101 {
+		http.Error(w, http.StatusText(a.status), a.status)
+		return
+	}
+	ws, err := s.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	s.connected = true
+	s.mu.Unlock()
+	c := &conn{ws: ws, frames: make(chan inFrame, 256)}
+	s.conns <- c
+	c.readLoop()
+}
+
+// decide applies the refusal plan, the revoked flag and the key to a connection attempt and records it.
+func (s *server) decide(a attempt) attempt {
 	s.mu.Lock()
 	if len(s.plan) > 0 {
 		a.status = s.plan[0]
@@ -190,20 +244,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case s.attempts <- a:
 	default:
 	}
-	if a.status != 101 {
-		http.Error(w, http.StatusText(a.status), a.status)
-		return
-	}
-	ws, err := s.upgrader.Upgrade(w, r, nil)
-	if err != nil {
-		return
-	}
-	s.mu.Lock()
-	s.connected = true
-	s.mu.Unlock()
-	c := &conn{ws: ws, frames: make(chan inFrame, 256)}
-	s.conns <- c
-	c.readLoop()
+	return a
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -362,6 +403,14 @@ type session struct {
 	// pings (under mu)
 	pings, pongs, missed int
 	maxPong              time.Duration
+
+	// sleep cycle, check 11 (under mu): the first sleep frame and whether its connection closed soon after
+	sleepSeen     bool
+	sleepFor      int64
+	sleepProblem  string
+	sleepAt       time.Time
+	sleepConn     *conn
+	sleepClosedAt time.Time
 }
 
 type stateSeen struct {
@@ -389,6 +438,13 @@ func (s *session) route(c *conn) *live {
 		ota: make(chan inFrame, 64), closed: make(chan struct{})}
 	go func() {
 		defer close(l.closed)
+		defer func() {
+			s.mu.Lock()
+			if s.sleepConn == c && s.sleepClosedAt.IsZero() {
+				s.sleepClosedAt = time.Now()
+			}
+			s.mu.Unlock()
+		}()
 		for f := range c.frames {
 			if len(f.raw) > maxFrameBytes {
 				s.limit("frame of %d bytes (limit 64 KB)", len(f.raw))
@@ -426,6 +482,8 @@ func (s *session) route(c *conn) *live {
 				s.onEvent(c, f)
 			case "state":
 				s.onState(c, f)
+			case "sleep":
+				s.onSleep(c, f)
 			default:
 				if f.typ == "ota_status" && s.cfg.ota {
 					select {
@@ -868,6 +926,9 @@ func newSession(cfg config) *session {
 		"Applies a desired state and reports it",
 		"Answers welcome.recheck from its remembered command ids",
 	}
+	if cfg.mqtt {
+		titles[3] = "Stays connected through MQTT keepalive for the whole soak (no ping frames over MQTT)"
+	}
 	for i := 1; i <= numChecks; i++ {
 		s.checks[i] = &check{title: titles[i]}
 	}
@@ -896,8 +957,20 @@ func (s *session) execute(ln net.Listener) (code int) {
 		}
 	}()
 	defer httpSrv.Close()
-	fmt.Printf("Edge conformance server\n  URL: %s://%s%s\n  key: %s\n  soak %s, pings every %s\n\nStart the client now.\n\n",
-		scheme, ln.Addr(), cfg.path, cfg.key, cfg.soak, cfg.pingInterval)
+	if cfg.mqtt {
+		b, err := newMQTTBroker(srv)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "mqtt:", err)
+			return 2
+		}
+		defer b.close()
+		srv.mqtt = b
+		fmt.Printf("Edge conformance server (MQTT)\n  URL: %s://%s%s  (MQTT over WebSocket, subprotocol mqtt)\n  client id: %s  password: %s\n  topics: %s, %s\n  soak %s on MQTT keepalive\n\nStart the client now.\n\n",
+			scheme, ln.Addr(), mqttPath, cfg.endpointID, cfg.key, upTopic(cfg.endpointID), downTopic(cfg.endpointID), cfg.soak)
+	} else {
+		fmt.Printf("Edge conformance server\n  URL: %s://%s%s\n  key: %s\n  soak %s, pings every %s\n\nStart the client now.\n\n",
+			scheme, ln.Addr(), cfg.path, cfg.key, cfg.soak, cfg.pingInterval)
+	}
 
 	defer func() {
 		if s.report() > 0 {
@@ -953,7 +1026,9 @@ func (s *session) execute(ln net.Listener) (code int) {
 	s.mu.Unlock()
 	welcomeAt := time.Now()
 	stopPing := make(chan struct{})
-	go s.pinger(l, stopPing)
+	if !cfg.mqtt {
+		go s.pinger(l, stopPing) // over MQTT the keepalive keeps the connection; the server sends no ping frames
+	}
 
 	// 4. Commands.
 	s.checkCommands(l)
@@ -976,7 +1051,11 @@ func (s *session) execute(ln net.Listener) (code int) {
 
 	// 3. Soak: pings answered for the whole period.
 	if rest := cfg.soak - time.Since(welcomeAt); rest > 0 {
-		s.logf("soak: answering pings for another %s", rest.Round(time.Second))
+		if cfg.mqtt {
+			s.logf("soak: staying connected through MQTT keepalive for another %s", rest.Round(time.Second))
+		} else {
+			s.logf("soak: answering pings for another %s", rest.Round(time.Second))
+		}
 		select {
 		case <-time.After(rest):
 		case <-l.closed:
@@ -1036,10 +1115,7 @@ func (s *session) execute(ln net.Listener) (code int) {
 	srv.mu.Unlock()
 	_ = conn2.send(map[string]any{"v": 1, "type": "close", "reason": "revoked"})
 	time.Sleep(200 * time.Millisecond)
-	conn2.wmu.Lock()
-	_ = conn2.ws.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "revoked"))
-	conn2.wmu.Unlock()
-	_ = conn2.ws.Close()
+	conn2.closeRevoked()
 	revokedAt := time.Now()
 	s.logf("sent close revoked; watching for %s that the client stays away", cfg.revokeWait)
 	if a, ok := s.waitAttempt(cfg.revokeWait); ok {
@@ -1072,7 +1148,9 @@ func (s *session) report() int {
 	s.mu.Lock()
 	// 3: pings
 	c3 := s.checks[3]
-	if s.pings == 0 {
+	if s.cfg.mqtt {
+		c3.note("MQTT: no ping frames; the connection stayed up through the soak on MQTT keepalive")
+	} else if s.pings == 0 {
 		c3.fail("no ping was sent (the run ended early)")
 	} else {
 		c3.note("%d pings, %d pongs, %d missed, slowest pong %d ms", s.pings, s.pongs, s.missed, s.maxPong.Milliseconds())
@@ -1118,6 +1196,7 @@ func (s *session) report() int {
 			fmt.Printf("            %s\n", n)
 		}
 	}
+	s.sleepReport()
 	failed += s.provisionReport()
 	if failed == 0 {
 		fmt.Printf("\nAll %d checks passed.\n", numChecks)

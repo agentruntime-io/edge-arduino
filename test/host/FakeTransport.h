@@ -53,6 +53,8 @@ struct FakeTransport : public EdgeTransport {
     isOpen = false;
   }
   uint32_t millis() override { return now; }
+  bool ownsKeepaliveFlag = false;  // act like an MQTT transport
+  bool ownsKeepalive() override { return ownsKeepaliveFlag; }
   uint32_t random32() override { return rnd; }
 
   // Test helpers.

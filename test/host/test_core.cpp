@@ -1255,6 +1255,89 @@ TEST(connect_403_is_enrollment_pending_after_a_restart) {
   CHECK(r.c.enrollmentPending());
 }
 
+// ---- Phase 4: MQTT transport, sleepy devices ---------------------------------------------------------------------
+
+TEST(endpoint_id_from_key) {
+  CHECK_EQ(EdgeProtocol::endpointIdFromKey("are_ep_6f021d5e8ec8215f0123_4a4626d4"), std::string("ep_6f021d5e8ec8215f0123"));
+  CHECK_EQ(EdgeProtocol::endpointIdFromKey("are_ep_test_secret"), std::string("ep_test"));
+  CHECK_EQ(EdgeProtocol::endpointIdFromKey("are_ep_test_"), std::string(""));
+  CHECK_EQ(EdgeProtocol::endpointIdFromKey("are__secret"), std::string(""));
+  CHECK_EQ(EdgeProtocol::endpointIdFromKey("arp_pk_x_y"), std::string(""));
+  CHECK_EQ(EdgeProtocol::endpointIdFromKey(""), std::string(""));
+}
+
+TEST(transport_that_owns_keepalive_skips_the_90_s_rule) {
+  Rig r;
+  r.t.ownsKeepaliveFlag = true;
+  r.up();
+  int before = r.t.closeCalls;
+  r.advance(200000, 1000);  // no frame for 200 s: MQTT keepalive, not the core, decides
+  CHECK(r.c.ready());
+  CHECK_EQ(r.t.closeCalls, before);
+}
+
+TEST(welcome_queued_and_idle) {
+  Rig r;
+  r.c.loop();
+  r.t.open();
+  r.c.loop();
+  r.t.recv(R"({"v":1,"type":"welcome","endpoint_id":"ep_test","accepted":{"relay1":["set_relay"]},"pending":{},"queued":2})");
+  r.c.loop();
+  CHECK(r.c.ready());
+  CHECK_EQ(r.c.queuedCommands(), 2u);
+  CHECK(!r.c.idle());  // two commands still to come
+  r.command("c1", R"({"on":true})");
+  CHECK(!r.c.idle());
+  r.command("c2", R"({"on":false})");
+  CHECK(r.c.idle());
+  // A report waiting for its interval keeps the board awake until it is sent.
+  JsonDocument s;
+  s["relay"] = false;
+  r.relay->report(s);
+  r.c.loop();
+  r.relay->report(s);  // second report within 1 s: pending
+  CHECK(!r.c.idle());
+  r.advance(1100);
+  CHECK(r.c.idle());
+}
+
+TEST(welcome_without_queued_is_idle_at_once) {
+  Rig r;
+  r.up();
+  CHECK_EQ(r.c.queuedCommands(), 0u);
+  CHECK(r.c.idle());
+}
+
+TEST(sleep_sends_the_frame_closes_and_comes_back_after_the_sleep) {
+  Rig r;
+  r.up();
+  CHECK(!r.c.sleep(0));
+  CHECK(!r.c.sleep(7 * 24 * 3600 + 1));
+  int closes = r.t.closeCalls, connects = r.t.connectCalls;
+  CHECK(r.c.sleep(300));
+  JsonDocument f = parse(r.t.last());
+  CHECK(f["type"] == "sleep");
+  CHECK_EQ(f["for_s"].as<int>(), 300);
+  CHECK_EQ(f["v"].as<int>(), 1);
+  CHECK_EQ(r.t.closeCalls, closes + 1);
+  CHECK(!r.c.ready());
+  CHECK(r.statuses.back() == "disconnected:sleep");
+  CHECK(!r.c.sleep(60));  // not ready any more
+  r.advance(299000, 1000);
+  CHECK_EQ(r.t.connectCalls, connects);  // still asleep
+  r.advance(2000, 1000);
+  CHECK_EQ(r.t.connectCalls, connects + 1);
+  CHECK_EQ((int)r.c.failures(), 0);  // a sleep is not a failure
+}
+
+TEST(sleep_before_welcome_is_refused) {
+  Rig r;
+  r.c.loop();
+  r.t.open();
+  r.c.loop();
+  CHECK(!r.c.sleep(60));
+}
+
 int main() {
   for (auto& t : tests()) {
     g_test = t.name;

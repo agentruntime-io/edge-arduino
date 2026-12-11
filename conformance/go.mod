@@ -4,7 +4,11 @@ go 1.22
 
 require (
 	github.com/gorilla/websocket v1.5.3
+	github.com/mochi-mqtt/server/v2 v2.7.9
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 )
 
-require golang.org/x/text v0.14.0 // indirect
+require (
+	github.com/rs/xid v1.4.0 // indirect
+	golang.org/x/text v0.21.0 // indirect
+)
