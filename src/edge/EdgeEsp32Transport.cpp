@@ -24,6 +24,9 @@ bool EdgeEsp32Transport::connect(const char* host, uint16_t port, const char* pa
     _ws.begin(host, port, path, "");
   }
   _ws.setAuthorization(authorizationHeader);  // sends "Authorization: <authorizationHeader>" as given
+  // arduinoWebSockets sends "Origin: file://" unless told otherwise, and servers that apply the browser origin
+  // check (gorilla/websocket's default) refuse the upgrade with 403. A device is not a browser: send no Origin.
+  _ws.setExtraHeaders("");
   _fragments.clear();
   _active = true;
   _open = false;
@@ -75,6 +78,9 @@ void EdgeEsp32Transport::handleEvent(WStype_t type, uint8_t* payload, size_t len
       _fragments.clear();
       break;
     case WStype_DISCONNECTED: {
+      // A drop found by WebSocketsClient::loop() fires this event inside that loop(), which then reconnects at once
+      // because the reconnect interval is 0, bypassing the core's backoff. Block that; connect() sets it back to 0.
+      _ws.setReconnectInterval(0xFFFFFFFFUL);
       bool wasActive = _active;
       _active = false;
       _open = false;
