@@ -126,6 +126,9 @@ void EdgePicoTransport::startSocket() {
     _ws.begin(_host.c_str(), _port, _path.c_str(), "");
   }
   _ws.setAuthorization(_auth.c_str());  // sends "Authorization: <value>" as given
+  // arduinoWebSockets sends "Origin: file://" unless told otherwise, and servers that apply the browser origin
+  // check (gorilla/websocket's default) refuse the upgrade with 403. A device is not a browser: send no Origin.
+  _ws.setExtraHeaders("");
   _stage = Stage::Running;
 }
 
@@ -190,6 +193,9 @@ void EdgePicoTransport::handleEvent(WStype_t type, uint8_t* payload, size_t leng
       _fragments.clear();
       break;
     case WStype_DISCONNECTED: {
+      // A drop found by WebSocketsClient::loop() fires this event inside that loop(), which then reconnects at once
+      // because the reconnect interval is 0, bypassing the core's backoff. Block that; connect() sets it back to 0.
+      _ws.setReconnectInterval(0xFFFFFFFFUL);
       bool wasActive = _stage == Stage::Running;
       _stage = Stage::Idle;
       _open = false;
