@@ -6,8 +6,9 @@
 // downloads the image from the router into the other app slot, checks its SHA-256, reboots into it and confirms it
 // after the first welcome. A new image that does not reach the platform within 3 boots or 10 minutes is rolled back.
 //
-// Partitions: the default 4 MB table ("Default 4MB with spiffs") has two app slots of 1.25 MB; bigger images need a
-// custom table (README, "Over-the-air updates"). The image you upload must be built from a sketch that calls
+// Partitions: build with Tools > Partition Scheme > "Minimal SPIFFS (1.9MB APP with OTA/128KB SPIFFS)"
+// (FQBN esp32:esp32:esp32:PartitionScheme=min_spiffs): two app slots of 1.9 MB. With protocol v2 this sketch (about
+// 1.32 MB) no longer fits the default table's 1.25 MB slots (README, "Over-the-air updates"). The image you upload must be built from a sketch that calls
 // enableOta() too, with setFirmwareVersion() equal to the manifest's version.
 #include <WiFi.h>
 #include <AgentRuntimeEdge.h>

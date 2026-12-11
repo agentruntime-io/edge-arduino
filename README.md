@@ -4,10 +4,13 @@ Connect a board to [AgentRuntime](https://agentruntime.io). Workflows and agents
 workflows, and its last reported state is kept. The board keeps one outbound TLS WebSocket to the platform: no
 tunnel, no broker, no inbound port.
 
-**Status:** 0.1.1. Compiled for Arduino-ESP32 core 4.0.0 (ESP32) and Arduino-Pico core 6.5.0 (Raspberry Pi Pico W,
-Pico 2 W). The ESP32 adapter has run against production `router.agentruntime.io` in Wokwi and in Espressif QEMU
-(Arduino-ESP32 core 3.3.12), and passes the ten checks of the conformance server in this repository there; not yet
-run on physical hardware. The protocol core passes its host tests and the same ten checks on the desktop.
+**Status:** `main` speaks **protocol version 2** (the Edge reliability release: a persistent command journal, an
+acknowledged event outbox, session epochs). It is not released yet: the last release, 0.1.1, speaks version 1, and
+the platform moves to version 2 in one step, so build from `main` only against a router that runs version 2 (or the
+conformance server here). Compiled for Arduino-ESP32 core 4.0.0 (ESP32) and Arduino-Pico core 6.5.0 (Raspberry Pi
+Pico W, Pico 2 W). The protocol core passes its host tests, the ten checks of the conformance server and the
+reliability checks RC1-RC10 on the desktop, over WebSocket and MQTT. Version 0.1.x ran against production
+`router.agentruntime.io` in Wokwi and in Espressif QEMU; version 2 has not run on a board or an emulator yet.
 
 Documentation: [Devices overview](https://docs.agentruntime.io/devices/overview),
 [Arduino library](https://docs.agentruntime.io/devices/arduino-library),
@@ -15,10 +18,10 @@ Documentation: [Devices overview](https://docs.agentruntime.io/devices/overview)
 
 | Board | Adapter | State |
 |---|---|---|
-| ESP32 (Arduino-ESP32 core 4.0.0; also run with 3.3.12) | `EdgeEsp32Transport` (WiFiClientSecure + arduinoWebSockets) | Example compiles with core 4.0.0 (`esp32:esp32:esp32`): 1,184,416 bytes flash (90% of the default 1.25 MB app partition), 51,092 bytes static RAM. Runs against production in Wokwi and Espressif QEMU (core 3.3.12); not yet run on a physical board |
-| ESP32 over MQTT (same core) | `EdgeEsp32MqttTransport` (ESP-IDF esp-mqtt, MQTT over secure WebSocket) | `examples/MqttSleepySensor` compiles (`esp32:esp32:esp32`): 1,141,796 bytes flash, 51,180 bytes static RAM. Passes the conformance checklist over MQTT with the host client (`MQTT=1 scripts/run-conformance.sh`); not yet run on a board, and MQTT is not yet switched on at `router.agentruntime.io` |
-| Raspberry Pi Pico W (RP2040; Arduino-Pico core 6.5.0, other versions untested) | `EdgePicoTransport` (BearSSL WiFiClientSecure + arduinoWebSockets) | Compiled, not yet run on hardware. `examples/PicoWRelayButton` compiles (`rp2040:rp2040:rpipicow`): 489,904 bytes flash, 72,980 bytes static RAM |
-| Raspberry Pi Pico 2 W (RP2350, Arm; Arduino-Pico core 6.5.0) | `EdgePicoTransport` | Compiled, not yet run on hardware. `rp2040:rp2040:rpipico2w`: 473,448 bytes flash, 74,632 bytes static RAM. RISC-V mode (`arch=riscv`): compiles (523,396 bytes flash, 90,220 bytes static RAM), compile check only |
+| ESP32 (Arduino-ESP32 core 4.0.0; also run with 3.3.12) | `EdgeEsp32Transport` (WiFiClientSecure + arduinoWebSockets) | Protocol v2 compiles with core 4.0.0 (`esp32:esp32:esp32`): `examples/RelayButton` 1,258,016 bytes flash (96% of the default 1.25 MB app partition), 51,660 bytes static RAM; `ReliableDispenser` 1,259,320 / 51,692; `ProvisionedRelay` 1,294,984 (98%) / 53,060. `OtaRelay` (1.32 MB) needs the "Minimal SPIFFS" partition scheme. 0.1.x ran against production in Wokwi and Espressif QEMU (core 3.3.12); v2 has not run on a board or emulator yet |
+| ESP32 over MQTT (same core) | `EdgeEsp32MqttTransport` (ESP-IDF esp-mqtt, MQTT over secure WebSocket) | `examples/MqttSleepySensor` compiles (`esp32:esp32:esp32`): 1,206,316 bytes flash, 51,604 bytes static RAM. Passes the conformance checklist and the reliability checks over MQTT with the host client (`MQTT=1 scripts/run-conformance.sh`); not yet run on a board, and MQTT is not yet switched on at `router.agentruntime.io` |
+| Raspberry Pi Pico W (RP2040; Arduino-Pico core 6.5.0, other versions untested) | `EdgePicoTransport` (BearSSL WiFiClientSecure + arduinoWebSockets) | Compiled, not yet run on hardware. `examples/PicoWRelayButton` (with the LittleFS store) compiles (`rp2040:rp2040:rpipicow`): 558,180 bytes flash, 73,804 bytes static RAM |
+| Raspberry Pi Pico 2 W (RP2350, Arm; Arduino-Pico core 6.5.0) | `EdgePicoTransport` | Compiled, not yet run on hardware. `rp2040:rp2040:rpipico2w`: 538,676 bytes flash, 76,304 bytes static RAM. RISC-V mode (`arch=riscv`): 599,360 bytes flash, 91,812 bytes static RAM, compile check only |
 | Anything else | Write an `EdgeTransport` ([PORTING.md](PORTING.md)) | |
 
 ## Quick start (ESP32, Pico W, Pico 2 W)
@@ -75,12 +78,13 @@ returns the device's answer; a device trigger on `button_pressed` starts a workf
 
 - Builds the capability document from `device()`, `command()`, `event()` and `state()`, checks it against the
   platform's rules before connecting, and sends it in `hello`.
-- Runs commands from `loop()` and answers each with `ack`. A repeated command id (a retry) gets the first answer and
-  the command does not run again; the last 32 ids per device are remembered. A command whose `ttl_ms` has passed is
-  refused with `expired` and not run.
-- Gives every event a unique key unless you pass one, and keeps to 10 events per second (burst 50). `emit()` returns
-  false when an event is not sent; `lastError()` says why (`not_connected`, `not_accepted`, `unknown_event`,
-  `rate_limited`, `too_large`).
+- Runs commands from `loop()` and answers each with `ack`. A repeated command id (a retry) gets the first answer with
+  `replayed: true` and the command does not run again: from the persistent journal for commands the platform tracks
+  there (class `final`, delivery `confirmed`), else from the last 32 ids per device in RAM. A command for another
+  session, or whose `ttl_ms` has passed, is refused and not run.
+- Keeps every event in an outbox until the platform acknowledges it, sends it again after a reconnect (oldest first,
+  within the rate limits), and gives it an id of its own. Persistent events survive a restart. `emit()` returns an
+  `EdgeEmit` that says what became of the event (see "Reliability").
 - Sends state at most once a second per device (the latest wins) and again after every reconnect.
 - Reconnects after any drop with exponential backoff and jitter, 1 to 60 seconds. After the platform closes the
   connection with `revoked`, it stops until you call `setKey()` with a different key.
@@ -90,8 +94,78 @@ returns the device's answer; a device trigger on `button_pressed` starts a workf
   starts NTP (`pool.ntp.org`, `time.nist.gov`) and waits up to 10 s without blocking `loop()`; if no answer comes it
   sets the clock to the firmware's build time and logs that.
 
-Make physical commands idempotent (set on or off, never toggle): if the connection drops after a command is sent,
-the platform cannot know whether it ran, and a retry must be harmless.
+Make physical commands idempotent (set on or off, never toggle) where you can. Commands that must not run twice
+(dispense, unlock) get class `final`: the platform tracks them in the board's journal and reports "uncertain"
+instead of guessing when it cannot know (see "Reliability").
+
+## Reliability
+
+Protocol version 2 adds what keeps commands and events safe across dropped connections, router restarts, outages and
+power cuts (the platform's Edge reliability design):
+
+**Delivery policies.** Each command has a delivery preset; the platform picks one from the class unless you declare
+another (only stricter):
+
+```cpp
+EdgeCommandOptions o;
+o.delivery = "confirmed";      // online_only, queue_until_expiry, desired_state or confirmed
+o.maxTriggerAgeS = 120;        // refused when the workflow's trigger event is older (optional)
+// o.maxQueueS, o.tracking = "journal", o.retry = "never": stricter overrides
+r.command("dispense", schema, "final", handler, "Dispense one item", o);
+```
+
+| Class | Default delivery | What the board does |
+|---|---|---|
+| `read_only` | `online_only` | runs it now, remembers the answer in RAM |
+| `undoable` | `queue_until_expiry` | the same; the platform may queue it while the board is away |
+| `final` | `confirmed` | **journal-tracked**: before running, the board writes the command to its journal (and reports `received`, then `executing`); after, it writes the outcome and acks. A repeat is answered from the journal, also after a restart. If power fails between the two writes, the platform shows the command **interrupted** (uncertain), never failed; `onInterrupted()` may settle it after the restart |
+
+**The journal and the store.** The journal (8 slots in NVS on ESP32, 16 with a file store) and the persistent
+outbox live in an `EdgeDurableStore`. `AgentRuntimeEdge` on ESP32 uses NVS by default. With LittleFS mounted you can
+use it instead (more slots, 20 times the flash write budget): `LittleFS.begin(); edge.useFileStore(LittleFS);`. The
+Pico W and Pico 2 W have no store until you call `useFileStore()` with a Flash Size that has an FS partition; without
+one, journal-tracked commands are unavailable (the Console shows "journal required"; an admin may accept a weaker
+guarantee) and events stay in RAM. `edge.setJournalSlots(4…64)` and `edge.setOutboxCapacity(ramRecords, ramBytes,
+persistentSlots)` change the sizes (call before `begin()`). `edge.wipeDurableStore()` forgets everything (a factory
+reset: the platform then sees a new generation of the board).
+
+**The resolver.** After a power cut in the middle of a journal-tracked command:
+
+```cpp
+edge.onInterrupted([](const EdgeInterrupted& in) {      // once per interrupted command, after boot
+  if (motorCounterMoved()) return EdgeVerdict::done(R"({"items":1})");
+  if (motorNeverStarted()) return EdgeVerdict::failed("not_started");
+  return EdgeVerdict::unknown();                         // stays "interrupted" for a person to check
+});
+```
+
+**Events.** Every event waits in the outbox until the platform has stored it. Declare how it is kept:
+
+```cpp
+EdgeEventOptions o;
+o.durability = EdgeDurability::Persistent;   // in flash until acknowledged; default Ram
+o.fallbackRam = true;                         // persistent only: keep in RAM when it cannot be written
+o.overflow = EdgeOverflow::DropNewest;        // when full: refuse new ones (default DropOldest)
+o.maxAgeS = 600;                              // drop it unsent after 10 minutes of uptime
+r.event("door_opened", nullptr, "The door opened", o);
+
+EdgeEmit e = r.emit("door_opened");
+if (!e.ok()) Serial.println(e.name());        // persisted, buffered_volatile, rejected_capacity, rejected_budget,
+                                              // rejected_size, storage_failed, rejected_rate, not_accepted
+```
+
+Events emitted while offline are sent after the next connect, oldest first. Records dropped on overflow or age are
+reported to the platform as a drop report, so a gap in the device's history is never silent. Flash writes are
+budgeted (60 an hour, burst 20 in NVS; 1200 an hour, burst 60 with a file store) so a chatty sketch cannot wear the
+flash out; `rejected_budget` says the budget is spent. `r.stateHistory(EdgeStateHistory::Ram)` (or `Persistent`)
+records every changed `report()` as its own record, so on/off/on while offline arrives as three history rows.
+
+**Storage health.** `edge.storageHealthJson()` is the block the board reports in `hello` and in health frames:
+journal slots free and blocked, outbox use, budget left, drops, and `degraded` (`budget_low`, `budget_exhausted`,
+`journal_full`, `storage_failed`, `outbox_full`). The Console shows it on the device page.
+
+**Router restarts.** A router shutting down closes connections with a reconnect hint; the board waits exactly that
+long (no backoff step), so a fleet does not reconnect all at once.
 
 ## Many boards: provisioning
 
@@ -186,8 +260,8 @@ What happens (`examples/OtaRelay`):
    the first welcome already rolls back (see PORTING.md, "Over-the-air updates on ESP32").
 
 **Partitions.** The default 4 MB table ("Default 4MB with spiffs") has two app slots of 1.25 MB (1,310,720 bytes);
-`examples/OtaRelay` uses about 1.26 MB of it, so there is little room. For bigger images pick "Minimal SPIFFS (1.9MB
-APP with OTA/190KB SPIFFS)" (Tools > Partition Scheme, or `--fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs`) or
+with protocol v2 `examples/OtaRelay` (about 1.32 MB) no longer fits, so build OTA sketches with "Minimal SPIFFS
+(1.9MB APP with OTA/128KB SPIFFS)" (Tools > Partition Scheme, or `--fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs`) or
 a custom `partitions.csv` with two `ota_0`/`ota_1` app partitions of equal size and an `otadata` partition. A table
 without a second app slot cannot take updates (`ota` is not announced). Every image you deliver over the air must call
 `enableOta()` itself, or it can never be updated again (and is rolled back at its next reset).
@@ -240,15 +314,19 @@ out of the welcome with error `unsupported_transport`.
 |---|---|
 | `edge.begin(key, host = "router.agentruntime.io", port = 443, path = "/v1/edge/connect")` | Start; connects from `loop()` |
 | `edge.device(key, name)` → `EdgeResource&` | Declare a device (keys match `^[a-z][a-z0-9_]{0,62}$`) |
-| `r.command(name, inputSchema, actionClass, handler, description = nullptr)` | `actionClass`: `read_only`, `undoable` or `final` (missing = `final`) |
-| `r.event(name, payloadSchema = {"type":"object"}, description = nullptr)` | |
-| `r.state(stateSchema)` | |
-| `r.emit(event, payload, key = nullptr)`, `r.emitJson(event, json, key)` | Send an event |
+| `r.command(name, inputSchema, actionClass, handler, description = nullptr, options = {})` | `actionClass`: `read_only`, `undoable` or `final` (missing = `final`); `EdgeCommandOptions` sets the delivery (see "Reliability") |
+| `r.event(name, payloadSchema = {"type":"object"}, description = nullptr, options = {})` | `EdgeEventOptions`: durability, fallback, overflow, max age |
+| `r.state(stateSchema)`, `r.stateHistory(EdgeStateHistory::Off/Ram/Persistent)` | |
+| `r.emit(event, payload, key = nullptr)`, `r.emitJson(event, json, key)` → `EdgeEmit` | Record an event (works offline); `key` is an optional business idempotency key; `.ok()`, `.name()` |
 | `r.report(state)`, `r.reportJson(json)` | Report the current state |
 | `r.onDesired(handler)` | Apply the desired state set in the cloud: `handler(desired, state)` gets only the keys to set, returns `true` when applied, may fill `state` with the device's reading; the library then reports the state (the last state with the desired keys set when `state` is left empty). Called from `loop()` after every welcome and every change, so make it idempotent |
 | `edge.loop()` | Call often |
-| `edge.idle()`, `edge.queuedCommands()` | Sleepy boards: true once the commands queued for this board (`welcome.queued`) are handled and nothing waits to be sent |
-| `edge.sleep(seconds)` | Tell the platform the board sleeps (1 s to 7 days), then close; reconnects after `seconds` if the board stays awake |
+| `edge.idle()`, `edge.queuedCommands()` | Sleepy boards: true once the commands queued for this board (`welcome.queued`) are handled, nothing waits to be sent and every record is acknowledged |
+| `edge.sleep(seconds)` | Tell the platform the board sleeps (1 s to 7 days), then close; waits up to 5 s for unacknowledged records first; reconnects after `seconds` if the board stays awake |
+| `edge.useStore(store)`, `edge.useFileStore(LittleFS, "/edge")` (ESP32, Pico), `edge.setJournalSlots(n)`, `edge.setOutboxCapacity(ram, bytes, persistent)` | Where and how much the journal and outbox keep (before `begin()`) |
+| `edge.onInterrupted(cb)` | Resolve journal-tracked commands interrupted by a restart |
+| `edge.storageHealthJson()`, `edge.wipeDurableStore()`, `edge.unavailable(resource, command)` | Storage health; factory reset of the store; commands the platform cannot offer now (`welcome.unavailable`) |
+| `edge.epoch()`, `edge.generation()`, `edge.boot()`, `edge.outboxRam()`, `edge.outboxPersistent()`, `edge.budgetLeft()` | Diagnostics |
 | `AgentRuntimeEdgeMqtt edge;` `edge.begin(key, host, port = 443, path = "/v1/edge/mqtt")` (ESP32) | The same client over MQTT (see above); `edge.transport().setKeepalive(s)`, `useTcp(true)` for `mqtts://` on port 8883 |
 | `edge.ready()`, `edge.stopped()`, `edge.accepted(resource, command)`, `edge.pending(…)` | Connection and approval state |
 | `edge.onStatus(cb)`, `edge.setLogger(fn)`, `edge.lastError()` | Diagnostics |
@@ -278,8 +356,8 @@ folder. The simulator's Wi-Fi is `Wokwi-GUEST` with no password.
 
 ## Conformance server
 
-`conformance/` is a small Go program that plays the platform on your desk and runs the ten checks of the
-compatibility checklist against any client, this library or your own:
+`conformance/` is a small Go program that plays the platform on your desk (protocol version 2) and runs the ten
+checks of the compatibility checklist against any client, this library or your own:
 
 ```sh
 cd conformance
@@ -301,6 +379,14 @@ id `ep_conformance`, password the test key), with the router's broker library. C
 MQTT keepalive" (the server sends no ping frames), refusals are CONNACK codes. Both modes report an optional check 11,
 the sleep cycle: a valid `sleep` frame, then the client hangs up within 5 s (`SKIP` for clients that never sleep).
 
+`-reliability` runs the reliability checks RC1-RC10 instead (PORTING.md, section 4): failure boundaries 3-7 of a
+journal-tracked command with crashes and dropped connections, an outage beyond the outbox's capacity (`-outage`,
+default an hour, 2 minutes with `-quick`), restarts with undelivered records, duplicate commands and events, session
+epochs, deadlines, every `emit()` outcome, the drain close and the journal's rules. It needs the test device of
+`test/host/host_client.cpp --reliability` (or a port of it) and a runner that restarts it when it exits:
+`RELIABILITY=1 scripts/run-conformance.sh` (add `MQTT=1` for MQTT) does both for the host build. The edge-micropython
+port runs the same checks against this server.
+
 `-ota` runs five over-the-air update checks instead of the checklist (O1-O5): the `ota` block in `hello`, refusing an
 image with a bad signature, the status sequence of a signed update served at `/v1/edge/firmware/<id>` (the first
 download is cut off halfway, so the client must resume with `Range`), and after the restart `hello` with
@@ -311,12 +397,18 @@ scripts/run-conformance.sh` runs the host build that way.
 ## Tests
 
 ```sh
-scripts/run-host-tests.sh       # protocol core on the desktop with a fake transport (C++17 compiler)
+scripts/run-host-tests.sh       # protocol core on the desktop with a fake transport and a fake store (C++17)
 scripts/run-conformance.sh      # the core over real sockets against the conformance server (needs Go)
+RELIABILITY=1 scripts/run-conformance.sh          # RC1-RC10 (about 6 minutes with the 2-minute outage)
+RELIABILITY=1 MQTT=1 scripts/run-conformance.sh   # the same over MQTT
 scripts/compile-boards.sh       # compile the examples for ESP32, Pico W, Pico 2 W (Arm and RISC-V) with arduino-cli
 ```
 
-The host tests run twice: with the default 64 KB frame cap and with the 16 KB cap of the RP2040 build. The
+The host tests run twice: with the default 64 KB frame cap and with the 16 KB cap of the RP2040 build.
+`test/host/test_reliability.cpp` covers the journal (reservation, eviction, high-water mark, retire, resolver), the
+receive path (epoch, deadline, dedupe, replay protection, latest-wins), every `emit()` outcome and the write budget,
+the outbox and drop reports, generation and boot, storage health, close hints and the admission lock, with a fake
+clock and a fake store that fails writes on request. The
 over-the-air suite (`test/host/test_ota.cpp`) runs every case of the shared manifest vectors
 (`test/vectors/ota_vectors.json`, the same file as the platform and the CLI) and the whole update flow against a fake
 platform; it fetches mbedTLS 3.6 into `build/third_party` the first time (the ESP32 core ships mbedTLS 3.6 in 3.x and

@@ -82,7 +82,7 @@ struct OneShotServer {
                          "Sec-WebSocket-Accept: x\r\n\r\n";
       send(c, resp.data(), (int)resp.size(), 0);
       recv(c, buf, sizeof buf, 0);  // the hello frame
-      std::string out = textFrame(R"({"v":1,"type":"close","reason":"revoked"})");
+      std::string out = textFrame(R"({"v":2,"type":"close","reason":"revoked"})");
       out += std::string("\x88\x02\x03\xe8", 4);  // close frame, code 1000
       send(c, out.data(), (int)out.size(), 0);
       closesock(c);
