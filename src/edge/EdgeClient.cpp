@@ -7,7 +7,7 @@
 #include <string.h>
 
 #ifndef EDGE_ARDUINO_VERSION
-#define EDGE_ARDUINO_VERSION "0.1.0"
+#define EDGE_ARDUINO_VERSION "0.1.1"
 #endif
 
 namespace EdgeProtocol {

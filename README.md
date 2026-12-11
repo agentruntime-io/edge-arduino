@@ -4,9 +4,10 @@ Connect a board to [AgentRuntime](https://agentruntime.io). Workflows and agents
 workflows, and its last reported state is kept. The board keeps one outbound TLS WebSocket to the platform: no
 tunnel, no broker, no inbound port.
 
-**Status:** 0.1.0. Compiled for Arduino-ESP32 core 4.0.0 (ESP32) and Arduino-Pico core 6.5.0 (Raspberry Pi Pico W,
-Pico 2 W); not yet run on physical hardware or in Wokwi. The protocol core passes its host tests and the ten checks of
-the conformance server in this repository.
+**Status:** 0.1.1. Compiled for Arduino-ESP32 core 4.0.0 (ESP32) and Arduino-Pico core 6.5.0 (Raspberry Pi Pico W,
+Pico 2 W). The ESP32 adapter has run against production `router.agentruntime.io` in Wokwi and in Espressif QEMU
+(Arduino-ESP32 core 3.3.12), and passes the ten checks of the conformance server in this repository there; not yet
+run on physical hardware. The protocol core passes its host tests and the same ten checks on the desktop.
 
 Documentation: [Devices overview](https://docs.agentruntime.io/devices/overview),
 [Arduino library](https://docs.agentruntime.io/devices/arduino-library),
@@ -14,19 +15,19 @@ Documentation: [Devices overview](https://docs.agentruntime.io/devices/overview)
 
 | Board | Adapter | State |
 |---|---|---|
-| ESP32 (Arduino-ESP32 core 4.0.0; other versions untested) | `EdgeEsp32Transport` (WiFiClientSecure + arduinoWebSockets) | Example compiles with core 4.0.0 (`esp32:esp32:esp32`): 1,184,416 bytes flash (90% of the default 1.25 MB app partition), 51,092 bytes static RAM; not yet run on a board |
+| ESP32 (Arduino-ESP32 core 4.0.0; also run with 3.3.12) | `EdgeEsp32Transport` (WiFiClientSecure + arduinoWebSockets) | Example compiles with core 4.0.0 (`esp32:esp32:esp32`): 1,184,416 bytes flash (90% of the default 1.25 MB app partition), 51,092 bytes static RAM. Runs against production in Wokwi and Espressif QEMU (core 3.3.12); not yet run on a physical board |
 | Raspberry Pi Pico W (RP2040; Arduino-Pico core 6.5.0, other versions untested) | `EdgePicoTransport` (BearSSL WiFiClientSecure + arduinoWebSockets) | Compiled, not yet run on hardware. `examples/PicoWRelayButton` compiles (`rp2040:rp2040:rpipicow`): 489,904 bytes flash, 72,980 bytes static RAM |
 | Raspberry Pi Pico 2 W (RP2350, Arm; Arduino-Pico core 6.5.0) | `EdgePicoTransport` | Compiled, not yet run on hardware. `rp2040:rp2040:rpipico2w`: 473,448 bytes flash, 74,632 bytes static RAM. RISC-V mode (`arch=riscv`): compiles (523,396 bytes flash, 90,220 bytes static RAM), compile check only |
 | Anything else | Write an `EdgeTransport` ([PORTING.md](PORTING.md)) | |
 
 ## Quick start (ESP32, Pico W, Pico 2 W)
 
-1. Install the library. It is not in the Arduino Library Manager yet: download `AgentRuntimeEdge-0.1.0.zip` from the
-   [GitHub release](https://github.com/agentruntime-io/edge-arduino/releases/tag/v0.1.0), then in the Arduino IDE
-   choose **Sketch > Include Library > Add .ZIP Library**. Install its dependencies from the Library Manager:
-   **ArduinoJson** 7 and **WebSockets** (Markus Sattler, 2.4 or newer). With arduino-cli:
-   `arduino-cli lib install ArduinoJson WebSockets`, then `arduino-cli lib install --zip-path AgentRuntimeEdge-0.1.0.zip`
-   (needs `library.enable_unsafe_install: true` in the arduino-cli config).
+1. Install the library: search for **AgentRuntimeEdge** in the Arduino Library Manager, which also installs its
+   dependencies **ArduinoJson** 7 and **WebSockets** (Markus Sattler, 2.4 or newer). With arduino-cli:
+   `arduino-cli lib install AgentRuntimeEdge`. In Wokwi, add `AgentRuntimeEdge` to `libraries.txt`. Without the Library
+   Manager, download `AgentRuntimeEdge-0.1.1.zip` from the
+   [GitHub release](https://github.com/agentruntime-io/edge-arduino/releases/tag/v0.1.1) and choose
+   **Sketch > Include Library > Add .ZIP Library**.
 2. In the AgentRuntime Console, open **Devices** and choose **Add endpoint**. Copy the firmware line it shows once,
    `#define EDGE_KEY "are_…"`.
 3. Open `examples/RelayButton` (ESP32) or `examples/PicoWRelayButton` (Pico W, Pico 2 W), paste that line over its
