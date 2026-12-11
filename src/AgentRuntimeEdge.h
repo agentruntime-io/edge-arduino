@@ -20,6 +20,7 @@
 
 #if defined(ARDUINO_ARCH_ESP32)
 #include "edge/EdgeEsp32Ota.h"
+#include "edge/EdgeEsp32MqttTransport.h"
 #include "edge/EdgeEsp32Provisioning.h"
 #include "edge/EdgeEsp32Transport.h"
 
@@ -67,6 +68,25 @@ class AgentRuntimeEdge : private EdgeProtocol::Esp32TransportHolder, public Edge
 
  private:
   std::string _hardwareId;
+};
+
+namespace EdgeProtocol {
+struct Esp32MqttTransportHolder {
+  EdgeEsp32MqttTransport _mqttTransport;
+};
+}  // namespace EdgeProtocol
+
+// The same client over MQTT (Edge Phase 4), for battery and telemetry boards: MQTT over secure WebSocket to
+// wss://router.agentruntime.io/v1/edge/mqtt, with MQTT keepalive instead of ping frames. Sleepy boards: after
+// begin(), wait for idle() (queued commands handled), then sleep(seconds) and deep sleep.
+class AgentRuntimeEdgeMqtt : private EdgeProtocol::Esp32MqttTransportHolder, public EdgeClient {
+ public:
+  AgentRuntimeEdgeMqtt() : EdgeClient(_mqttTransport) {}
+  EdgeEsp32MqttTransport& transport() { return _mqttTransport; }
+  bool begin(const char* key, const char* host = "router.agentruntime.io", uint16_t port = 443,
+             const char* path = "/v1/edge/mqtt") {
+    return EdgeClient::begin(key, host, port, path);
+  }
 };
 
 #elif defined(ARDUINO_ARCH_RP2040)

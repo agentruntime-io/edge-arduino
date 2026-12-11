@@ -52,6 +52,7 @@ static const uint32_t kBackoffMinMs = 1000;
 static const uint32_t kBackoffMaxMs = 60000;
 static const uint32_t kIdleTimeoutMs = 90000;            // no frame from the server (3 missed pings)
 static const uint32_t kConnectTimeoutMs = 30000;         // handshake not finished
+static const uint32_t kMaxSleepSeconds = 7 * 24 * 3600;  // longest sleep frame the server accepts
 static const size_t kMaxQueuedCommands = 16;
 // Provisioning: after a definite refusal (bad or used-up key, hardware id not allowed, already provisioned) the next
 // try waits 2.5 to 5 minutes; after 429 at least 60 s.
@@ -66,6 +67,10 @@ uint32_t backoffDelayMs(uint8_t failures, uint32_t random);
 
 // True when `name` matches ^[a-z][a-z0-9_]{0,62}$ (resource keys, command names, event names).
 bool validName(const char* name);
+
+// The endpoint id inside an endpoint key "are_<endpoint id>_<secret>" (the secret has no underscore), or "" when the
+// key does not look like one. MQTT transports use it as the client id.
+std::string endpointIdFromKey(const std::string& key);
 
 }  // namespace EdgeProtocol
 
@@ -233,6 +238,16 @@ class EdgeClient {
   void loop();
 
   bool ready() const { return _phase == Phase::Ready; }
+  // Sleepy devices (battery boards). After the welcome the server delivers the commands queued while the board was
+  // away; welcome.queued says how many. idle() is true when the client is ready, every one of those commands has
+  // been handled and nothing waits to be sent: the board may sleep now. queuedCommands() is the welcome's count.
+  bool idle() const;
+  uint32_t queuedCommands() const { return _queuedExpected; }
+  // Tell the server the board sleeps for `seconds` (1 to 7 days), then close the connection. The platform shows
+  // "asleep until about ..." and keeps commands sent meanwhile for callers that queue them. Call it when idle(), right
+  // before deep sleep. If the board stays awake, the client reconnects after `seconds`. False when not ready or the
+  // value is out of range.
+  bool sleep(uint32_t seconds);
   bool stopped() const { return _phase == Phase::Revoked || _phase == Phase::Invalid; }
   // True when the last welcome accepted the resource (and, if given, the command).
   bool accepted(const char* resourceKey, const char* command = nullptr) const;
@@ -306,6 +321,8 @@ class EdgeClient {
   uint32_t _tokensAt = 0;
   uint32_t _eventCounter = 0;
   uint32_t _rechecksAnswered = 0;
+  uint32_t _queuedExpected = 0;   // welcome.queued of the current connection
+  uint32_t _commandsHandled = 0;  // commands handled since that welcome
   // Provisioning (beginProvisioned).
   EdgeKeyStore* _store = nullptr;
   EdgeHttpClient* _http = nullptr;

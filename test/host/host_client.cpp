@@ -17,6 +17,7 @@
 #include <thread>
 
 #include "HostHttpClient.h"
+#include "HostMqttTransport.h"
 #include "HostOtaPlatform.h"
 #include "HostWsTransport.h"
 #include "edge/EdgeClient.h"
@@ -71,6 +72,7 @@ int main(int argc, char** argv) {
   int port = 8787, seconds = 4000;
   bool burst = true;
   std::string otaDir;
+  bool mqtt = false;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--host" && i + 1 < argc) host = argv[++i];
@@ -82,10 +84,13 @@ int main(int argc, char** argv) {
     else if (a == "--hardware-id" && i + 1 < argc) hardwareId = argv[++i];
     else if (a == "--key-file" && i + 1 < argc) keyFile = argv[++i];
     else if (a == "--ota" && i + 1 < argc) otaDir = argv[++i];
+    else if (a == "--mqtt") mqtt = true;  // MQTT over TCP (conformance server -mqtt -mqtt-tcp)
   }
   if (!otaDir.empty()) return runOta(otaDir, host, port, key, seconds);
 
-  HostWsTransport transport;
+  HostWsTransport wsTransport;
+  HostMqttTransport mqttTransport;
+  EdgeTransport& transport = mqtt ? static_cast<EdgeTransport&>(mqttTransport) : wsTransport;
   EdgeClient edge(transport);
   edge.setFirmwareVersion("host-demo-1.0");
   edge.setLogger([](const char* line) { printf("[client] %s\n", line); });

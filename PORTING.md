@@ -36,7 +36,7 @@ before its first TLS connect (10 s cap) and falls back to the firmware's build t
 | Part | Files | What it does | Board-specific? |
 |---|---|---|---|
 | **Protocol core** | `src/edge/EdgeClient.h/.cpp` | Builds and checks the capability document, runs `hello`/`welcome`, answers `ping`, dispatches `command` frames to handlers, remembers the last 32 command ids per resource, enforces `ttl_ms`, sends `event` and `state` within the limits, reconnects with backoff and jitter | No (C++17, ArduinoJson 7) |
-| **Transport adapter** | `src/edge/EdgeTransport.h` (interface), `src/edge/EdgeEsp32Transport.*`, `src/edge/EdgePicoTransport.*` | Opens the TLS WebSocket with the header, sends and receives text frames, reports connect and disconnect, gives the time in milliseconds and random numbers | Yes, one per network stack |
+| **Transport adapter** | `src/edge/EdgeTransport.h` (interface), `src/edge/EdgeEsp32Transport.*`, `src/edge/EdgePicoTransport.*`, `src/edge/EdgeEsp32MqttTransport.*` (MQTT) | Opens the TLS WebSocket with the header (or the MQTT connection with the key as password), sends and receives text frames, reports connect and disconnect, gives the time in milliseconds and random numbers | Yes, one per network stack |
 
 The interface:
 
@@ -169,7 +169,12 @@ most 16 KB with only local `$ref`s; no other fields; the whole document at most 
   After `close` with `rekey` (you just acked a new key), reconnect at once with the new key.
   After `close` with `revoked`, stop reconnecting until the key is changed.
 - Drop the connection and reconnect when no frame arrives for 90 s (three missed pings), when the handshake does not
-  finish in 30 s, or when no `welcome` arrives within 30 s of `hello`.
+  finish in 30 s, or when no `welcome` arrives within 30 s of `hello`. Over MQTT the server sends no pings: MQTT
+  keepalive (30 to 300 s) keeps the connection, so a transport that owns keepalive (`ownsKeepalive()`) skips the 90 s
+  rule.
+- Sleepy devices: the first `welcome` of a connection may carry `queued`, the number of queued commands the server
+  sends now. Handle them, then send `{"v":1,"type":"sleep","for_s":N}` (1 to 604800) and close the connection. The
+  server takes no new commands after a sleep frame (callers queue them) and drops a client still connected 10 s later.
 - Stay under the limits: 64 KB per frame (a build may cap lower, never higher), 10 events per second (burst 50), 1 state update per second per resource
   (the library sends the latest), JSON nested at most 32 deep.
 - Apply a `desired` state, then report your state; ignore one for a resource you do not have. Answer
@@ -309,6 +314,12 @@ from a board). It prints the URL and test key, then:
   limits on every frame (checks 5, 6, 8);
 - drops the connection, refuses two attempts with 503, measures the gaps and looks for jitter, accepts, then sends
   `close` `revoked` and watches that the client stays away (check 7).
+
+**MQTT.** `go run . -quick -mqtt` serves the checklist over MQTT over WebSocket at `/v1/edge/mqtt` (client id = the
+endpoint id, password = the key, topics `edge/v1/<endpoint id>/up` and `/down`, QoS 1, clean sessions). Check 3 becomes
+"stays connected through keepalive for the soak". Any other topic, a wildcard subscription or a retained publish gets
+the client dropped, as the router does with MQTT 3.1.1 clients. Check 11 (both modes, optional): a sleep frame with
+a valid `for_s`, then the client hangs up within 5 s.
 
 **Over-the-air updates.** `go run . -quick -ota` runs five extra checks (O1-O5) instead: the `ota` block in `hello`,
 refusing an image with a bad signature, a signed update's status sequence with a download cut off halfway (the client

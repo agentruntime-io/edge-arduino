@@ -16,6 +16,7 @@ Documentation: [Devices overview](https://docs.agentruntime.io/devices/overview)
 | Board | Adapter | State |
 |---|---|---|
 | ESP32 (Arduino-ESP32 core 4.0.0; also run with 3.3.12) | `EdgeEsp32Transport` (WiFiClientSecure + arduinoWebSockets) | Example compiles with core 4.0.0 (`esp32:esp32:esp32`): 1,184,416 bytes flash (90% of the default 1.25 MB app partition), 51,092 bytes static RAM. Runs against production in Wokwi and Espressif QEMU (core 3.3.12); not yet run on a physical board |
+| ESP32 over MQTT (same core) | `EdgeEsp32MqttTransport` (ESP-IDF esp-mqtt, MQTT over secure WebSocket) | `examples/MqttSleepySensor` compiles (`esp32:esp32:esp32`): 1,141,796 bytes flash, 51,180 bytes static RAM. Passes the conformance checklist over MQTT with the host client (`MQTT=1 scripts/run-conformance.sh`); not yet run on a board, and MQTT is not yet switched on at `router.agentruntime.io` |
 | Raspberry Pi Pico W (RP2040; Arduino-Pico core 6.5.0, other versions untested) | `EdgePicoTransport` (BearSSL WiFiClientSecure + arduinoWebSockets) | Compiled, not yet run on hardware. `examples/PicoWRelayButton` compiles (`rp2040:rp2040:rpipicow`): 489,904 bytes flash, 72,980 bytes static RAM |
 | Raspberry Pi Pico 2 W (RP2350, Arm; Arduino-Pico core 6.5.0) | `EdgePicoTransport` | Compiled, not yet run on hardware. `rp2040:rp2040:rpipico2w`: 473,448 bytes flash, 74,632 bytes static RAM. RISC-V mode (`arch=riscv`): compiles (523,396 bytes flash, 90,220 bytes static RAM), compile check only |
 | Anything else | Write an `EdgeTransport` ([PORTING.md](PORTING.md)) | |
@@ -202,6 +203,37 @@ boards, and use eFuse anti-rollback (`CONFIG_BOOTLOADER_APP_ANTI_ROLLBACK`, need
 security version must survive someone erasing NVS. Pico W and Pico 2 W: over-the-air updates are not supported yet;
 `enableOta()` returns false there and nothing is announced.
 
+## MQTT and sleepy boards (ESP32)
+
+Battery and telemetry boards can use MQTT instead of the WebSocket: same key, same declarations, same frames.
+`AgentRuntimeEdgeMqtt` connects with the ESP-IDF esp-mqtt client built into the Arduino-ESP32 core (no extra library)
+over secure WebSocket to `wss://router.agentruntime.io/v1/edge/mqtt`. The client id is the endpoint id (taken from
+the key), the password is the key; frames go on `edge/v1/<endpoint id>/up` and come on `/down`, QoS 1. MQTT keepalive
+(60 s by default, `transport().setKeepalive(30…300)`) replaces ping frames.
+
+A sleepy board wakes, connects, reports, handles the commands the platform queued for it while it slept, says how
+long it sleeps, and deep-sleeps:
+
+```cpp
+AgentRuntimeEdgeMqtt edge;
+// setup(): edge.begin(EDGE_KEY); declare devices as usual
+// loop():
+edge.loop();
+if (reported && edge.idle()) {           // welcome.queued commands handled, nothing left to send
+  edge.sleep(15 * 60);                   // the Console shows "asleep until about ..."
+  esp_sleep_enable_timer_wakeup(15 * 60 * 1000000ULL);
+  esp_deep_sleep_start();
+}
+```
+
+Callers reach a sleeping board by queueing: `device_command` with `queue_for_s` keeps the command until the board's
+next wake; without it they get `not_connected` with `asleep_until`. `sleep()` works on the WebSocket client too. See
+`examples/MqttSleepySensor`. Local MCP servers (`agentruntime connect`) need the WebSocket; over MQTT they are left
+out of the welcome with error `unsupported_transport`.
+
+**Status (2026-12-11).** Compile-checked for ESP32; not yet run on hardware. MQTT is not switched on at
+`router.agentruntime.io` yet; until it is, use the WebSocket client.
+
 ## API
 
 | Call | |
@@ -215,6 +247,9 @@ security version must survive someone erasing NVS. Pico W and Pico 2 W: over-the
 | `r.report(state)`, `r.reportJson(json)` | Report the current state |
 | `r.onDesired(handler)` | Apply the desired state set in the cloud: `handler(desired, state)` gets only the keys to set, returns `true` when applied, may fill `state` with the device's reading; the library then reports the state (the last state with the desired keys set when `state` is left empty). Called from `loop()` after every welcome and every change, so make it idempotent |
 | `edge.loop()` | Call often |
+| `edge.idle()`, `edge.queuedCommands()` | Sleepy boards: true once the commands queued for this board (`welcome.queued`) are handled and nothing waits to be sent |
+| `edge.sleep(seconds)` | Tell the platform the board sleeps (1 s to 7 days), then close; reconnects after `seconds` if the board stays awake |
+| `AgentRuntimeEdgeMqtt edge;` `edge.begin(key, host, port = 443, path = "/v1/edge/mqtt")` (ESP32) | The same client over MQTT (see above); `edge.transport().setKeepalive(s)`, `useTcp(true)` for `mqtts://` on port 8883 |
 | `edge.ready()`, `edge.stopped()`, `edge.accepted(resource, command)`, `edge.pending(…)` | Connection and approval state |
 | `edge.onStatus(cb)`, `edge.setLogger(fn)`, `edge.lastError()` | Diagnostics |
 | `edge.beginProvisioned(provisioningKey, host, port)` (ESP32) | Use the key stored in NVS, else trade the provisioning key for one once (see above) |
@@ -260,6 +295,11 @@ host build of this library: `scripts/run-conformance.sh`.
 The server also answers `POST /v1/edge/provision` for provisioning key `arp_pk_conformance_localtest` (`-provisioning-key`)
 with the test endpoint key, and reports an optional check `P` when the client provisions: it must trade the key once,
 then connect with the stored key. `PROVISION=1 scripts/run-conformance.sh` runs the host build that way.
+
+`-mqtt` runs the same checklist over MQTT (MQTT over WebSocket at `ws://<your computer>:8787/v1/edge/mqtt`, client
+id `ep_conformance`, password the test key), with the router's broker library. Check 3 becomes "stays connected through
+MQTT keepalive" (the server sends no ping frames), refusals are CONNACK codes. Both modes report an optional check 11,
+the sleep cycle: a valid `sleep` frame, then the client hangs up within 5 s (`SKIP` for clients that never sleep).
 
 `-ota` runs five over-the-air update checks instead of the checklist (O1-O5): the `ota` block in `hello`, refusing an
 image with a bad signature, the status sequence of a signed update served at `/v1/edge/firmware/<id>` (the first

@@ -21,6 +21,14 @@ uint32_t backoffDelayMs(uint8_t failures, uint32_t random) {
   return low + random % (cap - low + 1);
 }
 
+std::string endpointIdFromKey(const std::string& key) {
+  static const char kPrefix[] = "are_";
+  if (key.compare(0, 4, kPrefix) != 0) return "";
+  size_t last = key.rfind('_');
+  if (last == std::string::npos || last <= 4 || last + 1 >= key.size()) return "";
+  return key.substr(4, last - 4);
+}
+
 bool validName(const char* name) {
   if (!name || !name[0]) return false;
   if (name[0] < 'a' || name[0] > 'z') return false;
@@ -708,7 +716,7 @@ void EdgeClient::loop() {
     case Phase::Ready:
       if (!_t.connected()) {
         handleDisconnect(0);
-      } else if (now - _lastRx >= kIdleTimeoutMs) {
+      } else if (!_t.ownsKeepalive() && now - _lastRx >= kIdleTimeoutMs) {
         log("no frame from the server for %lu ms; reconnecting", (unsigned long)(now - _lastRx));
         dropConnection();
       } else if (_phase == Phase::Hello && now - _phaseAt >= kConnectTimeoutMs) {
@@ -891,6 +899,11 @@ void EdgeClient::handleText(const char* data, size_t len) {
     if (d["accepted"].is<JsonObjectConst>()) _accepted.set(d["accepted"]);
     if (d["pending"].is<JsonObjectConst>()) _pending.set(d["pending"]);
     bool first = _phase == Phase::Hello;
+    if (first) {
+      // Phase 4: how many queued commands the server delivers now (only the first welcome of a connection says).
+      _queuedExpected = d["queued"].is<uint32_t>() ? d["queued"].as<uint32_t>() : 0;
+      _commandsHandled = 0;
+    }
     _phase = Phase::Ready;
     _failures = 0;
     _enrollmentPending = false;  // approved
@@ -953,7 +966,36 @@ void EdgeClient::handleText(const char* data, size_t len) {
   // Unknown types are ignored, so newer servers can add frames.
 }
 
+bool EdgeClient::idle() const {
+  if (_phase != Phase::Ready || !_queue.empty() || _commandsHandled < _queuedExpected) return false;
+  for (const EdgeResource* r : _resources) {
+    if (r->_desiredPending) return false;
+    if (r->_statePending && !r->_state.empty() && accepted(r->_key.c_str())) return false;  // a report still to send
+  }
+  return true;
+}
+
+bool EdgeClient::sleep(uint32_t seconds) {
+  if (_phase != Phase::Ready || seconds < 1 || seconds > kMaxSleepSeconds) return false;
+  flushStates(false);  // a report that is due goes first (one waiting for its 1 s interval stays: check idle())
+  JsonDocument s;
+  s["v"] = kProtocolVersion;
+  s["type"] = "sleep";
+  s["for_s"] = seconds;
+  if (!send(s)) return false;
+  log("going to sleep for %lu s", (unsigned long)seconds);
+  _t.close();
+  _queue.clear();
+  // A board that stays awake comes back after the sleep it announced, without counting it as a failure.
+  _phase = Phase::Waiting;
+  _phaseAt = _t.millis();
+  _waitMs = seconds * 1000u;
+  status(EdgeStatus::Disconnected, "sleep");
+  return true;
+}
+
 void EdgeClient::handleCommand(const Queued& q) {
+  ++_commandsHandled;
   JsonDocument d;
   if (deserializeJson(d, q.frame, DeserializationOption::NestingLimit(kJsonNestingLimit))) return;
   const char* id = d["id"].as<const char*>();

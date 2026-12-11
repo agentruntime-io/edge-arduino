@@ -40,8 +40,13 @@ class EdgeTransport {
   virtual void onText(TextHandler cb, void* ctx) = 0;
   virtual void onDisconnect(DisconnectHandler cb, void* ctx) = 0;
 
-  // Close the connection, if any. Must not call the disconnect handler.
+  // Close the connection, if any. Must not call the disconnect handler. Frames already accepted by sendText() should
+  // still reach the server (the sleep frame is sent just before close()).
   virtual void close() = 0;
+
+  // True when the transport keeps the connection alive itself and notices a dead server (MQTT keepalive). The core
+  // then does not reconnect after 90 s without a frame: the server sends no pings on such a transport.
+  virtual bool ownsKeepalive() { return false; }
 
   // Milliseconds from a monotonic clock (Arduino millis()). Wraps around after about 49 days; the core uses unsigned
   // differences only.
