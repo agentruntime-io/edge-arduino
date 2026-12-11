@@ -256,7 +256,7 @@ struct OtaRig {
     c.loop();  // hello
   }
   void welcome() {
-    t.recv(R"({"v":1,"type":"welcome","endpoint_id":"ep_test","accepted":{"relay1":[]},"pending":{}})");
+    t.recv(R"({"v":2,"type":"welcome","epoch":1,"generation":1,"endpoint_id":"ep_test","accepted":{"relay1":[]},"pending":{}})");
     c.loop();
   }
   void up() {
@@ -272,7 +272,7 @@ struct OtaRig {
   }
   void offer(JsonObjectConst vec, const char* id = "rt_1", uint32_t ttl = 600000, const char* url = nullptr) {
     JsonDocument d;
-    d["v"] = 1;
+    d["v"] = 2;
     d["type"] = "ota";
     d["id"] = id;
     d["url"] = url ? std::string(url) : std::string("/v1/edge/firmware/") + id;
@@ -357,7 +357,7 @@ TEST(not_announced_without_valid_setup) {
   for (JsonVariantConst f : h["device"]["features"].as<JsonArrayConst>()) CHECK(f != "ota");
   CHECK(h["device"]["ota"].isNull());
   // An ota frame to a client without OTA is ignored like any unknown type.
-  t.recv(R"({"v":1,"type":"ota","id":"rt_x","url":"/v1/edge/firmware/rt_x","manifest":"{}","sig":"AA==","ttl_ms":1000})");
+  t.recv(R"({"v":2,"type":"ota","id":"rt_x","url":"/v1/edge/firmware/rt_x","manifest":"{}","sig":"AA==","ttl_ms":1000})");
   c.loop();
   CHECK_EQ(t.sent.size(), (size_t)1);
 }
@@ -381,10 +381,10 @@ TEST(device_vectors_through_the_client) {
     cl.loop();
     t.open();
     cl.loop();
-    t.recv(R"({"v":1,"type":"welcome","endpoint_id":"ep_test","accepted":{"relay1":[]},"pending":{}})");
+    t.recv(R"({"v":2,"type":"welcome","epoch":1,"generation":1,"endpoint_id":"ep_test","accepted":{"relay1":[]},"pending":{}})");
     cl.loop();
     JsonDocument d;
-    d["v"] = 1;
+    d["v"] = 2;
     d["type"] = "ota";
     d["id"] = "rt_v";
     d["url"] = "/v1/edge/firmware/rt_v";
@@ -505,10 +505,10 @@ TEST(cancel_during_download) {
   r.offer(deviceCase("accepted"));
   r.c.loop();
   CHECK_EQ(std::string(r.c.ota()->phase()), std::string("downloading"));
-  r.t.recv(R"({"v":1,"type":"ota_cancel","id":"rt_other"})");  // another id: ignored
+  r.t.recv(R"({"v":2,"type":"ota_cancel","id":"rt_other"})");  // another id: ignored
   r.c.loop();
   CHECK_EQ(std::string(r.c.ota()->phase()), std::string("downloading"));
-  r.t.recv(R"({"v":1,"type":"ota_cancel","id":"rt_1"})");
+  r.t.recv(R"({"v":2,"type":"ota_cancel","id":"rt_1"})");
   r.c.loop();
   std::vector<std::string> st = r.statuses();
   CHECK_EQ(st.back(), std::string("failed:cancelled"));

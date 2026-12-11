@@ -18,10 +18,10 @@ Documentation: [Devices overview](https://docs.agentruntime.io/devices/overview)
 
 | Board | Adapter | State |
 |---|---|---|
-| ESP32 (Arduino-ESP32 core 4.0.0; also run with 3.3.12) | `EdgeEsp32Transport` (WiFiClientSecure + arduinoWebSockets) | Example compiles with core 4.0.0 (`esp32:esp32:esp32`): 1,184,416 bytes flash (90% of the default 1.25 MB app partition), 51,092 bytes static RAM. Runs against production in Wokwi and Espressif QEMU (core 3.3.12); not yet run on a physical board |
-| ESP32 over MQTT (same core) | `EdgeEsp32MqttTransport` (ESP-IDF esp-mqtt, MQTT over secure WebSocket) | `examples/MqttSleepySensor` compiles (`esp32:esp32:esp32`): 1,141,796 bytes flash, 51,180 bytes static RAM. Passes the conformance checklist over MQTT with the host client (`MQTT=1 scripts/run-conformance.sh`); not yet run on a board, and MQTT is not yet switched on at `router.agentruntime.io` |
-| Raspberry Pi Pico W (RP2040; Arduino-Pico core 6.5.0, other versions untested) | `EdgePicoTransport` (BearSSL WiFiClientSecure + arduinoWebSockets) | Compiled, not yet run on hardware. `examples/PicoWRelayButton` compiles (`rp2040:rp2040:rpipicow`): 489,904 bytes flash, 72,980 bytes static RAM |
-| Raspberry Pi Pico 2 W (RP2350, Arm; Arduino-Pico core 6.5.0) | `EdgePicoTransport` | Compiled, not yet run on hardware. `rp2040:rp2040:rpipico2w`: 473,448 bytes flash, 74,632 bytes static RAM. RISC-V mode (`arch=riscv`): compiles (523,396 bytes flash, 90,220 bytes static RAM), compile check only |
+| ESP32 (Arduino-ESP32 core 4.0.0; also run with 3.3.12) | `EdgeEsp32Transport` (WiFiClientSecure + arduinoWebSockets) | Protocol v2 compiles with core 4.0.0 (`esp32:esp32:esp32`): `examples/RelayButton` 1,258,016 bytes flash (96% of the default 1.25 MB app partition), 51,660 bytes static RAM; `ReliableDispenser` 1,259,320 / 51,692; `ProvisionedRelay` 1,294,984 (98%) / 53,060. `OtaRelay` (1.32 MB) needs the "Minimal SPIFFS" partition scheme. 0.1.x ran against production in Wokwi and Espressif QEMU (core 3.3.12); v2 has not run on a board or emulator yet |
+| ESP32 over MQTT (same core) | `EdgeEsp32MqttTransport` (ESP-IDF esp-mqtt, MQTT over secure WebSocket) | `examples/MqttSleepySensor` compiles (`esp32:esp32:esp32`): 1,206,316 bytes flash, 51,604 bytes static RAM. Passes the conformance checklist and the reliability checks over MQTT with the host client (`MQTT=1 scripts/run-conformance.sh`); not yet run on a board, and MQTT is not yet switched on at `router.agentruntime.io` |
+| Raspberry Pi Pico W (RP2040; Arduino-Pico core 6.5.0, other versions untested) | `EdgePicoTransport` (BearSSL WiFiClientSecure + arduinoWebSockets) | Compiled, not yet run on hardware. `examples/PicoWRelayButton` (with the LittleFS store) compiles (`rp2040:rp2040:rpipicow`): 558,180 bytes flash, 73,804 bytes static RAM |
+| Raspberry Pi Pico 2 W (RP2350, Arm; Arduino-Pico core 6.5.0) | `EdgePicoTransport` | Compiled, not yet run on hardware. `rp2040:rp2040:rpipico2w`: 538,676 bytes flash, 76,304 bytes static RAM. RISC-V mode (`arch=riscv`): 599,360 bytes flash, 91,812 bytes static RAM, compile check only |
 | Anything else | Write an `EdgeTransport` ([PORTING.md](PORTING.md)) | |
 
 ## Quick start (ESP32, Pico W, Pico 2 W)
@@ -260,8 +260,8 @@ What happens (`examples/OtaRelay`):
    the first welcome already rolls back (see PORTING.md, "Over-the-air updates on ESP32").
 
 **Partitions.** The default 4 MB table ("Default 4MB with spiffs") has two app slots of 1.25 MB (1,310,720 bytes);
-`examples/OtaRelay` uses about 1.26 MB of it, so there is little room. For bigger images pick "Minimal SPIFFS (1.9MB
-APP with OTA/190KB SPIFFS)" (Tools > Partition Scheme, or `--fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs`) or
+with protocol v2 `examples/OtaRelay` (about 1.32 MB) no longer fits, so build OTA sketches with "Minimal SPIFFS
+(1.9MB APP with OTA/128KB SPIFFS)" (Tools > Partition Scheme, or `--fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs`) or
 a custom `partitions.csv` with two `ota_0`/`ota_1` app partitions of equal size and an `otadata` partition. A table
 without a second app slot cannot take updates (`ota` is not announced). Every image you deliver over the air must call
 `enableOta()` itself, or it can never be updated again (and is rolled back at its next reset).
