@@ -4,7 +4,7 @@
 // or, provisioning itself first (the key is kept in --key-file across runs, like NVS across boots):
 //   build/host_client --provision arp_pk_conformance_localtest --hardware-id AA:BB:CC:DD:EE:01 --key-file build/edge.key
 // After every welcome it reports its state and presses the button once; it applies a desired relay state; after the
-// first welcome it also sends a burst of 100 events (the core lets 50 through, then 10 per second). It exits after a "revoked" close, or after
+// first welcome it also sends a burst of 100 events (the outbox keeps them, dropping the oldest beyond 64 with a drop report, and sends them at 50 at once, then 10 per second, at most 8 unacked). It exits after a "revoked" close, or after
 // --seconds.
 // With --ota DIR it runs the over-the-air checks instead (conformance server -ota): it trusts the published test key
 // "a", keeps its "flash" and "NVS" in DIR, and on a restart builds a new client from DIR, like a board booting.
