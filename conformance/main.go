@@ -15,11 +15,13 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
 	"os"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -46,6 +48,7 @@ type config struct {
 	burstMin                    int
 	command, args               string
 	tlsCert, tlsKey             string
+	provisioningKey             string
 }
 
 func main() {
@@ -65,6 +68,8 @@ func main() {
 	flag.StringVar(&cfg.args, "args", "", "JSON arguments for -command (default: built from its input schema)")
 	flag.StringVar(&cfg.tlsCert, "tls-cert", "", "serve wss:// with this certificate (PEM)")
 	flag.StringVar(&cfg.tlsKey, "tls-key", "", "private key for -tls-cert (PEM)")
+	flag.StringVar(&cfg.provisioningKey, "provisioning-key", "arp_pk_conformance_localtest",
+		"the only provisioning key accepted at POST /v1/edge/provision (it answers -key)")
 	flag.Parse()
 	if *quick {
 		set := map[string]bool{}
@@ -140,16 +145,23 @@ func (c *conn) readLoop() {
 }
 
 type server struct {
-	cfg      config
-	mu       sync.Mutex
-	plan     []int
-	revoked  bool
-	attempts chan attempt
-	conns    chan *conn
-	upgrader websocket.Upgrader
+	cfg     config
+	mu      sync.Mutex
+	plan    []int
+	revoked bool
+	// Provisioning (optional): every POST /v1/edge/provision, and whether the endpoint key has connected yet.
+	provisions []provisionSeen
+	connected  bool
+	attempts   chan attempt
+	conns      chan *conn
+	upgrader   websocket.Upgrader
 }
 
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == provisionPath {
+		s.provision(w, r)
+		return
+	}
 	if r.URL.Path != s.cfg.path {
 		http.NotFound(w, r)
 		return
@@ -179,9 +191,113 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	s.mu.Lock()
+	s.connected = true
+	s.mu.Unlock()
 	c := &conn{ws: ws, frames: make(chan inFrame, 256)}
 	s.conns <- c
 	c.readLoop()
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Provisioning (Edge Phase 5): POST /v1/edge/provision trades -provisioning-key and a hardware id for -key, the
+// way the router does. Optional: a client that is given its endpoint key never calls it.
+
+const provisionPath = "/v1/edge/provision"
+
+type provisionSeen struct {
+	at         time.Time
+	hardwareID string
+	status     int
+	code       string
+	inQuery    bool // credentials in the query string
+}
+
+var hardwareIDPattern = regexp.MustCompile(`^[A-Za-z0-9:_-]{1,64}$`)
+
+func (s *server) provision(w http.ResponseWriter, r *http.Request) {
+	seen := provisionSeen{at: time.Now()}
+	q := strings.ToLower(r.URL.RawQuery)
+	seen.inQuery = strings.Contains(q, "arp_") || strings.Contains(q, "key") || strings.Contains(q, "token")
+	answer := func(status int, body map[string]any) {
+		seen.status = status
+		if code, ok := body["error"].(string); ok {
+			seen.code = code
+		}
+		s.mu.Lock()
+		s.provisions = append(s.provisions, seen)
+		s.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(body)
+	}
+	if r.Method != http.MethodPost {
+		answer(http.StatusMethodNotAllowed, map[string]any{"error": "method_not_allowed", "message": "use POST"})
+		return
+	}
+	if r.Header.Get("Authorization") != "Bearer "+s.cfg.provisioningKey {
+		answer(http.StatusUnauthorized, map[string]any{"error": "invalid_provisioning_key", "message": "the provisioning key is not valid"})
+		return
+	}
+	var body struct {
+		HardwareID string `json:"hardware_id"`
+		Firmware   string `json:"fw"`
+		Library    string `json:"lib"`
+	}
+	raw, _ := io.ReadAll(io.LimitReader(r.Body, 4096))
+	if err := json.Unmarshal(raw, &body); err != nil || !hardwareIDPattern.MatchString(body.HardwareID) {
+		answer(http.StatusBadRequest, map[string]any{"error": "invalid_hardware_id", "message": "hardware_id must be 1-64 characters of [A-Za-z0-9:_-]"})
+		return
+	}
+	seen.hardwareID = body.HardwareID
+	s.mu.Lock()
+	connected := s.connected
+	s.mu.Unlock()
+	if connected {
+		// The endpoint key already connected: a second board with this hardware id is a clone until an admin allows it.
+		answer(http.StatusConflict, map[string]any{"error": "already_provisioned", "message": "a device with this hardware id is already provisioned"})
+		return
+	}
+	answer(http.StatusCreated, map[string]any{"endpoint_id": s.cfg.endpointID, "key": s.cfg.key, "status": "active",
+		"name": "device-" + body.HardwareID})
+}
+
+// provisionReport prints the optional provisioning check and returns 1 when the client provisioned wrongly.
+func (s *session) provisionReport() int {
+	s.srv.mu.Lock()
+	seen := append([]provisionSeen(nil), s.srv.provisions...)
+	s.srv.mu.Unlock()
+	if len(seen) == 0 {
+		fmt.Printf(" P. -       Provisioning (optional): the client did not provision\n")
+		return 0
+	}
+	var problems []string
+	ok := 0
+	for i, p := range seen {
+		if p.inQuery {
+			problems = append(problems, fmt.Sprintf("request %d carried credentials in the query string", i+1))
+		}
+		if p.status == http.StatusCreated {
+			ok++
+		}
+	}
+	if ok == 0 {
+		problems = append(problems, fmt.Sprintf("no provision succeeded (%d refused; last: %d %s)", len(seen), seen[len(seen)-1].status, seen[len(seen)-1].code))
+	}
+	if ok > 1 {
+		problems = append(problems, fmt.Sprintf("provisioned %d times before connecting: the key was not kept", ok))
+	}
+	if len(problems) > 0 {
+		fmt.Printf(" P. FAIL    Provisioning (optional): trades the provisioning key once, then connects with the stored key\n")
+		for _, p := range problems {
+			fmt.Printf("            %s\n", p)
+		}
+		return 1
+	}
+	fmt.Printf(" P. PASS    Provisioning (optional): trades the provisioning key once, then connects with the stored key\n")
+	fmt.Printf("            provisioned once as hardware id %s\n", seen[0].hardwareID)
+	return 0
 }
 
 func (s *server) setPlan(p ...int) {
@@ -979,6 +1095,7 @@ func (s *session) report() int {
 			fmt.Printf("            %s\n", n)
 		}
 	}
+	failed += s.provisionReport()
 	if failed == 0 {
 		fmt.Printf("\nAll %d checks passed.\n", numChecks)
 	} else {

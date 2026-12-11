@@ -777,6 +777,273 @@ TEST(recheck_forgets_ids_beyond_the_window) {
   CHECK(r.t.sent.size() > 0 && r.t.sent[0].find("cmd_31") != std::string::npos);
 }
 
+// ---- Provisioning (Phase 5 part B) and the key store ------------------------------------------------------------
+
+// A scripted HTTPS client: answers in order; an empty script answers "no answer".
+struct FakeHttp : public EdgeHttpClient {
+  struct Answer {
+    bool ok;
+    int status;
+    std::string body;
+  };
+  std::vector<Answer> script;
+  struct Call {
+    std::string host, path, auth, body;
+    uint16_t port;
+  };
+  std::vector<Call> calls;
+  bool postJson(const char* host, uint16_t port, const char* path, const char* authorization, const char* body,
+                int& status, std::string& response) override {
+    calls.push_back({host, path, authorization, body, port});
+    if (script.empty()) return false;
+    Answer a = script.front();
+    script.erase(script.begin());
+    if (!a.ok) return false;
+    status = a.status;
+    response = a.body;
+    return true;
+  }
+};
+
+static const char* kProvKey = "arp_pk_0123456789abcdef0123_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+static const char* kIssued = R"({"endpoint_id":"ep_prov","key":"are_ep_prov_secret","status":"active","name":"pump-AA:BB"})";
+
+struct ProvRig {
+  FakeTransport t;
+  FakeHttp http;
+  EdgeMemoryKeyStore store;
+  EdgeClient c{t};
+  std::vector<std::string> statuses;
+  ProvRig() {
+    c.onStatus([this](EdgeStatus s, const char* d) { statuses.push_back(std::string(edgeStatusName(s)) + ":" + d); });
+    c.setFirmwareVersion("pump-1.0");
+    c.device("relay1", "Pump").event("tick");
+  }
+  bool begin(const char* key = kProvKey, const char* hw = "AA:BB:CC:DD:EE:01") {
+    return c.beginProvisioned(key, hw, store, http, "router.test", 443);
+  }
+  bool saw(const std::string& st) const {
+    for (auto& s : statuses)
+      if (s == st) return true;
+    return false;
+  }
+};
+
+TEST(provision_trades_the_key_once_stores_it_then_connects) {
+  ProvRig r;
+  r.http.script.push_back({true, 201, kIssued});
+  CHECK(r.begin());
+  r.c.loop();
+  CHECK_EQ(r.http.calls.size(), (size_t)1);
+  auto& call = r.http.calls[0];
+  CHECK_EQ(call.host, std::string("router.test"));
+  CHECK_EQ(call.path, std::string("/v1/edge/provision"));
+  CHECK_EQ(call.auth, std::string("Bearer ") + kProvKey);
+  JsonDocument body = parse(call.body);
+  CHECK_EQ(std::string(body["hardware_id"].as<const char*>()), std::string("AA:BB:CC:DD:EE:01"));
+  CHECK_EQ(std::string(body["fw"].as<const char*>()), std::string("pump-1.0"));
+  CHECK(std::string(body["lib"].as<const char*>()).rfind("edge-arduino/", 0) == 0);
+  std::string stored;
+  CHECK(r.store.load(EdgeKeyStore::Current, stored));
+  CHECK_EQ(stored, std::string("are_ep_prov_secret"));
+  CHECK(r.saw("provisioned:ep_prov"));
+  CHECK_EQ(r.t.connectCalls, 0);
+  r.c.loop();  // connect at once with the new key
+  CHECK_EQ(r.t.connectCalls, 1);
+  CHECK_EQ(r.t.auth, std::string("Bearer are_ep_prov_secret"));
+  CHECK_EQ(r.t.path, std::string("/v1/edge/connect"));
+  // The provisioning key never goes on the WebSocket.
+  CHECK(r.t.auth.find("arp_") == std::string::npos);
+  r.t.open();
+  r.c.loop();
+  for (auto& f : r.t.sent) CHECK(f.find("arp_") == std::string::npos);
+  CHECK_EQ(r.http.calls.size(), (size_t)1);
+}
+
+TEST(stored_key_is_used_and_survives_a_restart) {
+  EdgeMemoryKeyStore store;  // stands in for NVS across two boots
+  {
+    ProvRig r;
+    r.http.script.push_back({true, 201, kIssued});
+    CHECK(r.c.beginProvisioned(kProvKey, "AA:BB", store, r.http, "router.test", 443));
+    r.c.loop();
+    CHECK_EQ(r.http.calls.size(), (size_t)1);
+  }
+  ProvRig boot2;
+  CHECK(boot2.c.beginProvisioned(kProvKey, "AA:BB", store, boot2.http, "router.test", 443));
+  boot2.c.loop();
+  CHECK_EQ(boot2.http.calls.size(), (size_t)0);  // no second provision
+  CHECK_EQ(boot2.t.connectCalls, 1);
+  CHECK_EQ(boot2.t.auth, std::string("Bearer are_ep_prov_secret"));
+  CHECK(boot2.c.hasKey());
+}
+
+TEST(provision_refusal_waits_minutes_and_does_not_connect) {
+  ProvRig r;
+  r.http.script.push_back({true, 409, R"({"error":"already_provisioned","message":"..."})"});
+  r.begin();
+  r.c.loop();
+  CHECK(r.saw("provisioning_refused:already_provisioned"));
+  CHECK_EQ(std::string(r.c.lastError()), std::string("already_provisioned"));
+  CHECK(r.c.retryDelayMs() >= EdgeProtocol::kProvisionRefusedRetryMs / 2);
+  CHECK(r.c.retryDelayMs() <= EdgeProtocol::kProvisionRefusedRetryMs);
+  r.t.now += r.c.retryDelayMs() - 1;
+  r.c.loop();
+  CHECK_EQ(r.http.calls.size(), (size_t)1);
+  CHECK_EQ(r.t.connectCalls, 0);
+  // Every definite refusal keeps its code.
+  r.http.script.push_back({true, 401, R"({"error":"invalid_provisioning_key"})"});
+  r.t.now += 1;
+  r.c.loop();
+  CHECK_EQ(r.http.calls.size(), (size_t)2);
+  CHECK(r.saw("provisioning_refused:invalid_provisioning_key"));
+  r.http.script.push_back({true, 403, ""});
+  r.t.now += r.c.retryDelayMs();
+  r.c.loop();
+  CHECK(r.saw("provisioning_refused:http_403"));
+  CHECK_EQ(r.t.connectCalls, 0);
+}
+
+TEST(provision_outage_backs_off_like_connect) {
+  ProvRig r;
+  r.t.rnd = 0;
+  r.begin();
+  r.c.loop();  // no answer at all
+  CHECK(r.saw("unavailable:provision"));
+  CHECK(r.c.retryDelayMs() >= 1000 && r.c.retryDelayMs() <= 2000);
+  r.http.script.push_back({true, 503, R"({"error":"unavailable"})"});
+  r.t.now += r.c.retryDelayMs();
+  r.c.loop();
+  CHECK_EQ(r.http.calls.size(), (size_t)2);
+  CHECK(r.c.retryDelayMs() >= 2000 && r.c.retryDelayMs() <= 4000);
+  r.http.script.push_back({true, 429, R"({"error":"rate_limited"})"});
+  r.t.now += r.c.retryDelayMs();
+  r.c.loop();
+  CHECK(r.c.retryDelayMs() >= EdgeProtocol::kProvisionRateLimitedMs);
+  r.http.script.push_back({true, 200, R"({"endpoint_id":"ep_prov"})"});  // no key: not accepted
+  r.t.now += r.c.retryDelayMs();
+  r.c.loop();
+  std::string k;
+  CHECK(!r.store.load(EdgeKeyStore::Current, k));
+  r.http.script.push_back({true, 201, kIssued});
+  r.t.now += r.c.retryDelayMs();
+  r.c.loop();
+  CHECK(r.store.load(EdgeKeyStore::Current, k));
+  CHECK_EQ(r.t.connectCalls, 0);
+  r.c.loop();
+  CHECK_EQ(r.t.connectCalls, 1);
+}
+
+TEST(key_that_cannot_be_stored_is_not_used) {
+  ProvRig r;
+  r.store.failSaves = true;
+  r.http.script.push_back({true, 201, kIssued});
+  r.begin();
+  r.c.loop();
+  CHECK(r.saw("provisioning_refused:key_store_failed"));
+  r.c.loop();
+  CHECK_EQ(r.t.connectCalls, 0);  // never connects with a key it could lose
+  // The platform re-issues a key for a board that never connected; the next try stores it.
+  r.store.failSaves = false;
+  r.http.script.push_back({true, 200, R"({"endpoint_id":"ep_prov","key":"are_ep_prov_second","status":"active"})"});
+  r.t.now += r.c.retryDelayMs();
+  r.c.loop();
+  r.c.loop();
+  CHECK_EQ(r.t.auth, std::string("Bearer are_ep_prov_second"));
+}
+
+TEST(enrollment_pending_until_the_first_welcome) {
+  ProvRig r;
+  r.http.script.push_back({true, 201, R"({"endpoint_id":"ep_prov","key":"are_ep_prov_secret","status":"pending"})"});
+  r.begin();
+  r.c.loop();
+  CHECK(r.c.enrollmentPending());
+  CHECK(r.saw("enrollment_pending:"));
+  r.c.loop();               // connect
+  r.statuses.clear();
+  r.t.refuse(503);          // the router refuses an endpoint that waits for approval
+  CHECK(r.saw("enrollment_pending:503"));
+  CHECK(!r.saw("unavailable:503"));
+  r.t.now += r.c.retryDelayMs();
+  r.c.loop();
+  r.t.refuse(403);
+  CHECK(r.saw("enrollment_pending:403"));
+  r.t.now += r.c.retryDelayMs();
+  r.c.loop();               // approved meanwhile
+  r.t.open();
+  r.c.loop();
+  r.t.recv(R"({"v":1,"type":"welcome","endpoint_id":"ep_prov","accepted":{"relay1":[]},"pending":{}})");
+  r.c.loop();
+  CHECK(r.c.ready());
+  CHECK(!r.c.enrollmentPending());
+  r.statuses.clear();
+  r.t.drop();
+  r.t.now += r.c.retryDelayMs();
+  r.c.loop();
+  r.t.refuse(503);
+  CHECK(r.saw("unavailable:503"));
+}
+
+TEST(bad_provisioning_input_stops_without_a_request) {
+  ProvRig a;
+  CHECK(!a.begin("are_ep_x_not_a_provisioning_key"));
+  a.c.loop();
+  CHECK(a.c.stopped());
+  CHECK_EQ(a.http.calls.size(), (size_t)0);
+  CHECK(a.saw("provisioning_refused:invalid_provisioning_key"));
+  ProvRig b;
+  CHECK(!b.begin(kProvKey, "has space"));
+  CHECK(b.c.stopped());
+  CHECK(b.saw("provisioning_refused:invalid_hardware_id"));
+  ProvRig c;
+  CHECK(!c.begin(kProvKey, ""));
+  ProvRig d;
+  std::string longId(65, 'a');
+  CHECK(!d.begin(kProvKey, longId.c_str()));
+  ProvRig e;
+  std::string maxId(64, 'a');
+  CHECK(e.begin(kProvKey, maxId.c_str()));
+}
+
+TEST(set_key_is_stored_and_forget_provisions_again) {
+  ProvRig r;
+  r.http.script.push_back({true, 201, kIssued});
+  r.begin();
+  r.c.loop();
+  r.c.setKey("are_ep_prov_rotated");
+  std::string k;
+  CHECK(r.store.load(EdgeKeyStore::Current, k));
+  CHECK_EQ(k, std::string("are_ep_prov_rotated"));
+  CHECK(r.c.forgetStoredKey());
+  CHECK(!r.store.load(EdgeKeyStore::Current, k));
+  ProvRig boot2;
+  boot2.http.script.push_back({true, 409, R"({"error":"already_provisioned"})"});
+  boot2.c.beginProvisioned(kProvKey, "AA:BB", r.store, boot2.http, "router.test", 443);
+  boot2.c.loop();
+  CHECK_EQ(boot2.http.calls.size(), (size_t)1);
+  // A stored key that is not an endpoint key is ignored.
+  EdgeMemoryKeyStore odd;
+  odd.save(EdgeKeyStore::Current, "garbage");
+  ProvRig boot3;
+  boot3.c.beginProvisioned(kProvKey, "AA:BB", odd, boot3.http, "router.test", 443);
+  boot3.c.loop();
+  CHECK_EQ(boot3.http.calls.size(), (size_t)1);
+}
+
+TEST(memory_key_store_slots) {
+  EdgeMemoryKeyStore s;
+  std::string k;
+  CHECK(!s.load(EdgeKeyStore::Current, k));
+  CHECK(s.save(EdgeKeyStore::Current, "are_a"));
+  CHECK(s.save(EdgeKeyStore::Next, "are_b"));
+  CHECK(s.load(EdgeKeyStore::Current, k) && k == "are_a");
+  CHECK(s.load(EdgeKeyStore::Next, k) && k == "are_b");
+  CHECK(!s.save(EdgeKeyStore::Current, ""));
+  CHECK(s.erase(EdgeKeyStore::Next));
+  CHECK(!s.load(EdgeKeyStore::Next, k));
+  CHECK(s.load(EdgeKeyStore::Current, k) && k == "are_a");
+}
+
 int main() {
   for (auto& t : tests()) {
     g_test = t.name;

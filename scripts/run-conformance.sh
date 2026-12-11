@@ -2,6 +2,7 @@
 # Runs the conformance server against the host build of the protocol core.
 #   scripts/run-conformance.sh            # quick run (about a minute)
 #   scripts/run-conformance.sh -soak 1h   # extra flags go to the server
+#   PROVISION=1 scripts/run-conformance.sh   # the client provisions itself first (key kept in build/edge.key)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$ROOT/scripts/host-env.sh"
@@ -9,14 +10,20 @@ PORT="${PORT:-8787}"
 
 mkdir -p "$ROOT/build"
 "$CXX" $CXXFLAGS -I "$ROOT/src" -I "$ROOT/test/host" -I "$ARDUINOJSON_DIR" \
-  "$ROOT/src/edge/EdgeClient.cpp" "$ROOT/test/host/HostWsTransport.cpp" "$ROOT/test/host/host_client.cpp" \
+  "$ROOT/src/edge/EdgeClient.cpp" "$ROOT/test/host/HostWsTransport.cpp" "$ROOT/test/host/HostHttpClient.cpp" \
+  "$ROOT/test/host/host_client.cpp" \
   -o "$ROOT/build/host_client$EXE" $LIBS
 (cd "$ROOT/conformance" && go build -o "$ROOT/build/edge-conformance$EXE" .)
 
 "$ROOT/build/edge-conformance$EXE" -quick -addr "127.0.0.1:$PORT" "$@" > "$ROOT/build/conformance.log" 2>&1 &
 SERVER=$!
 sleep 1
-"$ROOT/build/host_client$EXE" --port "$PORT" > "$ROOT/build/host_client.log" 2>&1 &
+CLIENT_ARGS=(--port "$PORT")
+if [ -n "${PROVISION:-}" ]; then
+  rm -f "$ROOT/build/edge.key"  # a fresh board: no stored key
+  CLIENT_ARGS+=(--provision arp_pk_conformance_localtest --key "" --key-file "$ROOT/build/edge.key")
+fi
+"$ROOT/build/host_client$EXE" "${CLIENT_ARGS[@]}" > "$ROOT/build/host_client.log" 2>&1 &
 CLIENT=$!
 set +e
 wait $SERVER

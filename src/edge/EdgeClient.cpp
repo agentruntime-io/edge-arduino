@@ -111,6 +111,10 @@ const char* edgeStatusName(EdgeStatus s) {
     case EdgeStatus::Revoked: return "revoked";
     case EdgeStatus::InvalidCapabilities: return "invalid_capabilities";
     case EdgeStatus::ServerError: return "server_error";
+    case EdgeStatus::Provisioning: return "provisioning";
+    case EdgeStatus::Provisioned: return "provisioned";
+    case EdgeStatus::ProvisioningRefused: return "provisioning_refused";
+    case EdgeStatus::EnrollmentPending: return "enrollment_pending";
   }
   return "?";
 }
@@ -256,6 +260,147 @@ bool EdgeClient::begin(const char* key, const char* host, uint16_t port, const c
   return !_key.empty();
 }
 
+static bool validHardwareId(const char* s) {
+  if (!s || !*s) return false;
+  size_t n = 0;
+  for (; s[n]; ++n) {
+    char c = s[n];
+    bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == ':' || c == '_' || c == '-';
+    if (!ok || n >= kMaxHardwareIdBytes) return false;
+  }
+  return true;
+}
+
+bool EdgeClient::beginProvisioned(const char* provisioningKey, const char* hardwareId, EdgeKeyStore& store,
+                                  EdgeHttpClient& http, const char* host, uint16_t port, const char* path,
+                                  const char* provisionPath) {
+  _store = &store;
+  _http = &http;
+  _provisioningKey = provisioningKey ? provisioningKey : "";
+  _hardwareId = hardwareId ? hardwareId : "";
+  _provisionPath = provisionPath ? provisionPath : "/v1/edge/provision";
+  _enrollmentPending = false;
+  std::string stored;
+  bool have = store.load(EdgeKeyStore::Current, stored) && stored.rfind("are_", 0) == 0;
+  // begin() sets up the transport, the boot id and the first attempt; with no stored key that attempt provisions.
+  begin(have ? stored.c_str() : "", host, port, path);
+  _needProvision = !have;
+  if (have) return true;
+  if (_provisioningKey.rfind("arp_", 0) != 0) {
+    _lastError = "invalid_provisioning_key";
+    log("no stored key and the provisioning key does not start with arp_");
+    _phase = Phase::Invalid;
+    status(EdgeStatus::ProvisioningRefused, "invalid_provisioning_key");
+    return false;
+  }
+  if (!validHardwareId(_hardwareId.c_str())) {
+    _lastError = "invalid_hardware_id";
+    log("hardware id must be 1-64 characters of [A-Za-z0-9:_-]");
+    _phase = Phase::Invalid;
+    status(EdgeStatus::ProvisioningRefused, "invalid_hardware_id");
+    return false;
+  }
+  return true;
+}
+
+bool EdgeClient::forgetStoredKey() {
+  if (!_store) return false;
+  bool a = _store->erase(EdgeKeyStore::Current);
+  bool b = _store->erase(EdgeKeyStore::Next);
+  return a && b;
+}
+
+// Wait a random time in [cap/2, cap] (at least minMs) before the next provisioning try.
+void EdgeClient::waitBeforeProvisioning(uint32_t minMs, uint32_t capMs) {
+  uint32_t half = capMs / 2;
+  _waitMs = half + (half ? _t.random32() % (half + 1) : 0);
+  if (_waitMs < minMs) _waitMs = minMs;
+  if (_failures < 250) ++_failures;
+  _phase = Phase::Waiting;
+  _phaseAt = _t.millis();
+  log("provisioning again in %lu ms", (unsigned long)_waitMs);
+}
+
+// One provisioning request: POST {hardware_id, fw, lib} with the provisioning key. On success the endpoint key is
+// stored first (a board that loses power before the write provisions again and gets a new key for the same endpoint,
+// because it never connected), then the client connects with it.
+void EdgeClient::provisionAttempt() {
+  status(EdgeStatus::Provisioning);
+  JsonDocument req;
+  req["hardware_id"] = _hardwareId;
+  req["fw"] = _fw;
+  req["lib"] = "edge-arduino/" EDGE_ARDUINO_VERSION;
+  std::string body;
+  serializeJson(req, body);
+  std::string auth = "Bearer " + _provisioningKey;
+  int code = 0;
+  std::string resp;
+  if (!_http->postJson(_host.c_str(), _port, _provisionPath.c_str(), auth.c_str(), body.c_str(), code, resp)) {
+    _lastError = "unavailable";
+    log("provisioning: no answer");
+    status(EdgeStatus::Unavailable, "provision");
+    scheduleRetry();
+    return;
+  }
+  JsonDocument d;
+  bool parsed = !deserializeJson(d, resp, DeserializationOption::NestingLimit(kJsonNestingLimit));
+  const char* err = parsed ? d["error"].as<const char*>() : nullptr;
+  if (code == 200 || code == 201) {
+    const char* key = parsed ? d["key"].as<const char*>() : nullptr;
+    const char* epStatus = parsed ? d["status"].as<const char*>() : nullptr;
+    const char* epId = parsed ? d["endpoint_id"].as<const char*>() : nullptr;
+    if (!key || strncmp(key, "are_", 4) != 0) {
+      _lastError = "unavailable";
+      log("provisioning: answer %d without a key", code);
+      status(EdgeStatus::Unavailable, "provision");
+      scheduleRetry();
+      return;
+    }
+    if (!_store->save(EdgeKeyStore::Current, key)) {
+      // Not stored: do not use it. The next try gets a new key for the same endpoint (it never connected).
+      _lastError = "key_store_failed";
+      log("provisioning: the key could not be stored");
+      status(EdgeStatus::ProvisioningRefused, "key_store_failed");
+      scheduleRetry();
+      return;
+    }
+    _key = key;
+    _auth = "Bearer " + _key;
+    _needProvision = false;
+    _failures = 0;
+    _endpointId = epId ? epId : "";
+    log("provisioned as %s (%s)", _endpointId.c_str(), epStatus ? epStatus : "active");
+    status(EdgeStatus::Provisioned, _endpointId.c_str());
+    if (epStatus && !strcmp(epStatus, "pending")) {
+      _enrollmentPending = true;
+      status(EdgeStatus::EnrollmentPending);
+    }
+    _phase = Phase::Waiting;  // connect at once
+    _phaseAt = _t.millis();
+    _waitMs = 0;
+    return;
+  }
+  if (code == 429 || code >= 500) {
+    _lastError = code == 429 ? "rate_limited" : "unavailable";
+    log("provisioning: HTTP %d", code);
+    status(EdgeStatus::Unavailable, _lastError.c_str());
+    if (code == 429) {
+      waitBeforeProvisioning(kProvisionRateLimitedMs, 2 * kProvisionRateLimitedMs);
+    } else {
+      scheduleRetry();
+    }
+    return;
+  }
+  // 400, 401, 403, 409: definite refusals. Retried slowly: an admin may revoke a duplicate, open the re-provisioning
+  // window, raise the key's uses or add the board to the allowlist.
+  char fallback[16];
+  snprintf(fallback, sizeof fallback, "http_%d", code);
+  _lastError = err && *err ? err : fallback;
+  log("provisioning refused: HTTP %d %s", code, _lastError.c_str());
+  status(EdgeStatus::ProvisioningRefused, _lastError.c_str());
+  waitBeforeProvisioning(kProvisionRefusedRetryMs / 2, kProvisionRefusedRetryMs);
+}
+
 void EdgeClient::end() {
   _t.close();
   _queue.clear();
@@ -267,6 +412,10 @@ void EdgeClient::setKey(const char* key) {
   if (k == _key) return;  // after "revoked", only a different key resumes
   _key = k;
   _auth = "Bearer " + _key;
+  if (_store && !_key.empty()) {
+    if (!_store->save(EdgeKeyStore::Current, _key.c_str())) log("the new key could not be stored");
+    _needProvision = false;
+  }
   if (_phase == Phase::Idle || _phase == Phase::Invalid) return;
   _t.close();
   _queue.clear();
@@ -406,7 +555,13 @@ void EdgeClient::loop() {
   uint32_t now = _t.millis();
   switch (_phase) {
     case Phase::Waiting:
-      if (now - _phaseAt >= _waitMs) startAttempt();
+      if (now - _phaseAt >= _waitMs) {
+        if (_needProvision) {
+          provisionAttempt();
+        } else {
+          startAttempt();
+        }
+      }
       break;
     case Phase::Connecting:
       if (_t.connected()) {
@@ -533,7 +688,11 @@ void EdgeClient::disconnectThunk(void* ctx, int httpStatus) { static_cast<EdgeCl
 void EdgeClient::handleDisconnect(int httpStatus) {
   if (_phase != Phase::Connecting && _phase != Phase::Hello && _phase != Phase::Ready) return;
   _queue.clear();
-  if (httpStatus == 401) {
+  if (_enrollmentPending && (httpStatus == 403 || httpStatus == 503)) {
+    // Provisioned in admin mode: the router refuses the key until an admin approves the board.
+    _lastError = "enrollment_pending";
+    status(EdgeStatus::EnrollmentPending, httpStatus == 403 ? "403" : "503");
+  } else if (httpStatus == 401) {
     _lastError = "unauthorized";
     status(EdgeStatus::Unauthorized, "401");
   } else if (httpStatus == 503) {
@@ -586,6 +745,7 @@ void EdgeClient::handleText(const char* data, size_t len) {
     bool first = _phase == Phase::Hello;
     _phase = Phase::Ready;
     _failures = 0;
+    _enrollmentPending = false;  // approved
     if (first)
       for (EdgeResource* r : _resources)
         if (!r->_state.empty()) r->_statePending = true;
