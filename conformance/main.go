@@ -49,6 +49,7 @@ type config struct {
 	command, args               string
 	tlsCert, tlsKey             string
 	provisioningKey             string
+	ota                         bool // run the over-the-air update checks (ota.go) instead of the checklist
 }
 
 func main() {
@@ -70,6 +71,7 @@ func main() {
 	flag.StringVar(&cfg.tlsKey, "tls-key", "", "private key for -tls-cert (PEM)")
 	flag.StringVar(&cfg.provisioningKey, "provisioning-key", "arp_pk_conformance_localtest",
 		"the only provisioning key accepted at POST /v1/edge/provision (it answers -key)")
+	flag.BoolVar(&cfg.ota, "ota", false, "run the over-the-air update checks (ota.go) instead of the checklist")
 	flag.Parse()
 	if *quick {
 		set := map[string]bool{}
@@ -155,11 +157,16 @@ type server struct {
 	attempts   chan attempt
 	conns      chan *conn
 	upgrader   websocket.Upgrader
+	fw         *firmwareServer // -ota: the signed image served at /v1/edge/firmware/{id}
 }
 
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == provisionPath {
 		s.provision(w, r)
+		return
+	}
+	if s.fw != nil && strings.HasPrefix(r.URL.Path, firmwarePath) {
+		s.serveFirmware(w, r)
 		return
 	}
 	if r.URL.Path != s.cfg.path {
@@ -336,6 +343,7 @@ type session struct {
 	doc       *document
 	accepted  map[string][]string
 	helloCaps []byte
+	lastHello map[string]json.RawMessage // the last valid hello (under mu)
 
 	// events, state and limits (under mu)
 	eventKeys   map[string]bool
@@ -372,11 +380,13 @@ type live struct {
 	hello  chan inFrame
 	pong   chan inFrame
 	ack    chan inFrame
+	ota    chan inFrame // ota_status frames (-ota only)
 	closed chan struct{}
 }
 
 func (s *session) route(c *conn) *live {
-	l := &live{c: c, hello: make(chan inFrame, 4), pong: make(chan inFrame, 64), ack: make(chan inFrame, 64), closed: make(chan struct{})}
+	l := &live{c: c, hello: make(chan inFrame, 4), pong: make(chan inFrame, 64), ack: make(chan inFrame, 64),
+		ota: make(chan inFrame, 64), closed: make(chan struct{})}
 	go func() {
 		defer close(l.closed)
 		for f := range c.frames {
@@ -417,6 +427,13 @@ func (s *session) route(c *conn) *live {
 			case "state":
 				s.onState(c, f)
 			default:
+				if f.typ == "ota_status" && s.cfg.ota {
+					select {
+					case l.ota <- f:
+					default:
+					}
+					continue
+				}
 				_ = c.send(errFrame("unknown_type", "unknown frame type "+f.typ, ""))
 				s.logf("refused unknown frame type %q", f.typ)
 			}
@@ -648,6 +665,9 @@ func (s *session) greet(l *live, first bool, extra map[string]any) bool {
 	if first {
 		s.helloCaps = compact(caps)
 	}
+	s.mu.Lock()
+	s.lastHello = h.m
+	s.mu.Unlock()
 	welcome := map[string]any{"v": 1, "type": "welcome", "endpoint_id": s.cfg.endpointID, "accepted": s.accepted, "pending": map[string]any{}}
 	for k, v := range extra {
 		welcome[k] = v
@@ -827,6 +847,9 @@ func run(cfg config) int {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "listen:", err)
 		return 2
+	}
+	if cfg.ota {
+		return newSession(cfg).executeOTA(ln)
 	}
 	return newSession(cfg).execute(ln)
 }

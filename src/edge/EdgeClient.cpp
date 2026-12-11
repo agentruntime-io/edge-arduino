@@ -237,6 +237,7 @@ bool EdgeResource::reportJson(const char* stateJson) {
 EdgeClient::EdgeClient(EdgeTransport& transport) : _t(transport) {}
 
 EdgeClient::~EdgeClient() {
+  delete _ext;
   for (EdgeResource* r : _resources) delete r;
 }
 
@@ -664,6 +665,7 @@ bool EdgeClient::pending(const char* resourceKey, const char* command) const {
 }
 
 void EdgeClient::loop() {
+  if (_ext) _ext->loop();
   if (_phase == Phase::Idle || _phase == Phase::Revoked || _phase == Phase::Invalid) return;
   _t.poll();
   uint32_t now = _t.millis();
@@ -693,6 +695,7 @@ void EdgeClient::loop() {
         dev["lib"] = "edge-arduino/" EDGE_ARDUINO_VERSION;
         JsonArray feats = dev["features"].to<JsonArray>();
         if (_store) feats.add("rekey");
+        if (_ext) _ext->hello(hello.as<JsonObject>(), dev, feats);
         hello["capabilities"] = serialized(capabilityDocument());
         status(EdgeStatus::Connected);
         if (!send(hello)) dropConnection();
@@ -896,6 +899,7 @@ void EdgeClient::handleText(const char* data, size_t len) {
       for (EdgeResource* r : _resources)
         if (!r->_state.empty()) r->_statePending = true;
     status(EdgeStatus::Ready, _endpointId.c_str());
+    if (_ext) _ext->welcome(first);
     // Commands whose outcome the cloud did not learn (the connection dropped before the ack arrived): answer each id
     // still in the dedup window with its stored ack. Ids no longer remembered stay unknown in the cloud.
     if (d["recheck"].is<JsonArrayConst>()) answerRecheck(d["recheck"].as<JsonArrayConst>());
@@ -943,6 +947,8 @@ void EdgeClient::handleText(const char* data, size_t len) {
     } else {
       dropConnection();
     }
+  } else if (_ext) {
+    _ext->frame(type, d);
   }
   // Unknown types are ignored, so newer servers can add frames.
 }

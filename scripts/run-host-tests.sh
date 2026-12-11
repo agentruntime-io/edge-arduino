@@ -20,4 +20,12 @@ echo "-- with EDGE_MAX_FRAME_BYTES=16384 (RP2040 default)"
 "$CXX" $CXXFLAGS -I "$ROOT/src" -I "$ROOT/test/host" -I "$ARDUINOJSON_DIR" \
   "$ROOT/src/edge/EdgeClient.cpp" "$ROOT/test/host/HostWsTransport.cpp" "$ROOT/test/host/test_transport.cpp" \
   -o "$ROOT/build/test_transport$EXE" $LIBS
-"$ROOT/build/test_transport$EXE"
+"$ROOT/build/test_transport$EXE" && echo
+
+# Over-the-air updates: the shared manifest vectors and the update flow against a fake platform (mbedTLS from
+# host-env.sh, the same API as the ESP32 core).
+echo "-- over-the-air updates"
+"$CXX" $CXXFLAGS -I "$ROOT/src" -I "$ROOT/test/host" -I "$ARDUINOJSON_DIR" -I "$MBEDTLS_INC" \
+  "$ROOT/src/edge/EdgeClient.cpp" "$ROOT/src/edge/EdgeOta.cpp" "$ROOT/src/edge/EdgeOtaManifest.cpp" \
+  "$ROOT/test/host/test_ota.cpp" "$MBEDTLS_LIB" -o "$ROOT/build/test_ota$EXE" $LIBS $MBEDTLS_LIBS
+"$ROOT/build/test_ota$EXE" "$ROOT/test/vectors/ota_vectors.json"

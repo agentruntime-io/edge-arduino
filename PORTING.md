@@ -218,6 +218,67 @@ cut, in a second slot. Then:
 
 The platform accepts both keys until the new one has been used once, then refuses the old one.
 
+### Over-the-air updates (optional)
+
+Announce `ota` in `device.features` and `device.ota: {target, product, key_ids, security_version, slot_bytes}` only
+if the board has a second app slot and can switch back to the first by itself. `key_ids` are the trusted signing keys
+(at most 2): `k_` + the first 16 hex characters of SHA-256 of the key's DER SubjectPublicKeyInfo.
+`security_version` is the highest confirmed one (kept across power cuts). Then:
+
+- `ota` `{id, url, manifest, sig, ttl_ms}`: check, before downloading anything and in this order, that the manifest's
+  `key_id` is trusted (`untrusted_key`), that `sig` (base64 DER ECDSA P-256 over SHA-256 of the exact `manifest`
+  bytes) verifies (`bad_signature`), that the manifest is valid and byte-for-byte canonical (`invalid_manifest`;
+  rules in the platform contract, section 13.2), then `product` (`wrong_product`), `target` (`wrong_target`),
+  `security_version` ≥ the stored one (`security_version_too_low`), `size` ≤ the slot (`too_large`). A refusal is
+  `{"type":"ota_status","id","status":"failed","error":"<code>"}`. `test/vectors/ota_vectors.json` (sections
+  `canonical`, `verify`, `device`) holds the cases every implementation must agree on.
+- To postpone, send `deferred` with `retry_after_s`. Otherwise send `accepted`, download `GET <url>` from the router
+  with `Authorization: Bearer <endpoint key>` (resume with `Range: bytes=<n>-`, answered `206`; `403 no_live_offer`
+  means the offer is gone), write into the other slot while computing SHA-256, and report `downloading` with `pct` at
+  every 10%. Then `verifying` (hash: `hash_mismatch`), `installing` (write and switch the boot slot: `write_failed`),
+  `rebooting`, restart. Before switching, store the target id and the old slot so they survive a power cut.
+  `ota_cancel` with the running id: stop and send `failed` `cancelled`. Other errors: `download_failed`,
+  `low_memory`.
+- After the restart: send `"ota": {"id", "result": "booted"}` in `hello` and the manifest's `version` as `fw`; after
+  the first `welcome`, confirm the image, store its `security_version` and send `ota_status` `confirmed`. Without a
+  `welcome` within 3 boots or 10 minutes, boot the old slot and, from it, report `"result": "rolled_back"` in `hello`
+  (and `ota_status` `rolled_back` after the welcome).
+
+This library implements the checks and the flow once (`EdgeOtaManifest.*`, `EdgeOta.*`, host-tested); a board supplies
+an `EdgeOtaPlatform` (slots, boot partition, persistent store, HTTPS download, restart) and calls
+`EdgeClient::enableOta(product, publicKeyPem, securityVersion, platform)`.
+
+### Over-the-air updates on ESP32: what the core does (checked 2026-12-11)
+
+- **Arduino-ESP32 4.0.0** (ESP-IDF 6.1.1; `tools/esp32-libs/4.0.0/sdkconfig`): `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`,
+  `CONFIG_APP_ROLLBACK_ENABLE=y`, `CONFIG_BOOTLOADER_APP_ANTI_ROLLBACK` not set. So the precompiled bootloader has app
+  rollback on: a new image boots as `PENDING_VERIFY`, and if the board resets before the app is marked valid the
+  bootloader marks it aborted and boots the previous slot. But `initArduino()` (`cores/esp32/esp32-hal-misc.c`) calls
+  `verifyRollbackLater()` (weak, returns false) before `setup()` and, for a `PENDING_VERIFY` image, `verifyOta()` (weak,
+  true) and then `esp_ota_mark_app_valid_cancel_rollback()`: by default every new image is confirmed before the sketch
+  runs, which would make the bootloader's rollback useless.
+- **What the library does:** `EdgeEsp32Ota.cpp` defines `verifyRollbackLater()`. It returns true only on the first boot
+  after the library itself installed an image (a marker in RTC memory set just before `esp_restart()`), so that image
+  stays `PENDING_VERIFY` until the first `welcome`, when the library calls `esp_ota_mark_app_valid_cancel_rollback()`.
+  A crash, watchdog or power cut before that makes the bootloader go back to the old image; the old image finds the
+  update record in NVS and reports `rolled_back`. Images installed another way (ArduinoOTA, HTTPUpdate) are confirmed
+  at startup as before. The library's own boot counter (3 boots) and 10-minute timer apply as well; they matter when
+  the bootloader has no app rollback (custom builds), and the 10-minute timer covers an image that runs but never
+  reaches the platform (it calls `esp_ota_mark_app_invalid_rollback_and_reboot()`, or sets the old boot partition).
+  With the core's bootloader, then, "3 boots" is effectively "the first reset". A sketch that defines its own
+  `verifyRollbackLater()` builds with `-DEDGE_OTA_NO_ROLLBACK_HOOK` and calls `edgeOtaDeferValidation()` from it.
+- **Arduino-ESP32 3.x:** the same `initArduino()` code and, as far as we know, the same rollback setting in its
+  precompiled bootloader; not checked on this machine (only core 4.0.0 is installed), so check
+  `tools/esp32-libs/<version>/sdkconfig` before relying on it.
+- **mbedTLS:** core 4.0 ships mbedTLS 4.1.1 (TF-PSA-Crypto), where the old `sha256.h`/`ecdsa.h` APIs are private.
+  The library uses only `mbedtls_pk_parse_public_key`, `mbedtls_pk_write_pubkey_der`, `mbedtls_pk_verify` and
+  `mbedtls_md` (SHA-256), which mbedTLS 3.6 (core 3.x, host tests) and 4.x both keep, and calls `psa_crypto_init()`
+  on 4.x.
+- **Memory:** the download opens a second TLS connection while the WebSocket stays up. The 60 KB free-heap floor for
+  `low_memory` is an estimate (two mbedTLS sessions with 16 KB record buffers each, plus HTTP buffers); measure free
+  heap during a download on a real board and raise the floor, or close the socket during the download, if it is
+  tight. Not measured yet: no board was available when this was built.
+
 ## 4. Conformance checklist
 
 A client is compatible when it passes all of these against the conformance server:
@@ -248,6 +309,11 @@ from a board). It prints the URL and test key, then:
   limits on every frame (checks 5, 6, 8);
 - drops the connection, refuses two attempts with 503, measures the gaps and looks for jitter, accepts, then sends
   `close` `revoked` and watches that the client stays away (check 7).
+
+**Over-the-air updates.** `go run . -quick -ota` runs five extra checks (O1-O5) instead: the `ota` block in `hello`,
+refusing an image with a bad signature, a signed update's status sequence with a download cut off halfway (the client
+must resume with `Range`), and after the restart `hello` with `ota {id, result: booted}` plus `confirmed`. The client
+must trust the published test key "a" of `test/vectors/ota_vectors.json`.
 
 What it cannot see: whether a repeated command really did not run again on the device (it checks that the answer is
 the same), and whether the platform would start a second workflow for a duplicate key (it reports duplicates it

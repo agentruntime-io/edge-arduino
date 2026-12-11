@@ -31,6 +31,8 @@ class EdgeEsp32Transport : public EdgeTransport {
   void useTls(bool on) { _tls = on; }
   // Trust these root certificates (PEM, several may be concatenated) instead of the bundled ones. Kept by pointer.
   void setCACert(const char* pem) { _ca = pem; }
+  bool tls() const { return _tls; }
+  const char* caCert() const { return _ca; }
 
   bool connect(const char* host, uint16_t port, const char* path, const char* authorizationHeader) override;
   bool connected() override { return _open; }
