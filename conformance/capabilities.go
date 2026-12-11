@@ -3,7 +3,9 @@ package main
 // The capability document rules of the platform, as it applies them when a device announces itself: unknown fields
 // refused, names ^[a-z][a-z0-9_]{0,62}$, at most 32 resources and 32 commands and 32 events per resource, classes read_only/undoable/final (missing = final), every schema a JSON
 // object of at most 16 KB that compiles as JSON Schema draft 2020-12 with only local references, the whole document
-// at most 128 KB.
+// at most 128 KB. Protocol v2 (reliability spec 3.2): per command delivery, max_queue_s, tracking, retry and
+// max_trigger_age_s (stricter overrides only); per event durability, fallback, overflow and max_age_s; per resource
+// state_history.
 
 import (
 	"bytes"
@@ -42,6 +44,7 @@ type resourceDoc struct {
 	Commands     map[string]command `json:"commands,omitempty"`
 	Events       map[string]event   `json:"events,omitempty"`
 	StateSchema  json.RawMessage    `json:"state_schema,omitempty"`
+	StateHistory string             `json:"state_history,omitempty"`
 	MCPURL       string             `json:"mcp_url,omitempty"`
 
 	compiledState  *jsonschema.Schema
@@ -50,14 +53,37 @@ type resourceDoc struct {
 }
 
 type command struct {
-	Description string          `json:"description,omitempty"`
-	Class       string          `json:"class"`
-	InputSchema json.RawMessage `json:"input_schema"`
+	Description    string          `json:"description,omitempty"`
+	Class          string          `json:"class"`
+	InputSchema    json.RawMessage `json:"input_schema"`
+	Delivery       string          `json:"delivery,omitempty"`
+	MaxQueueS      *int            `json:"max_queue_s,omitempty"`
+	Tracking       string          `json:"tracking,omitempty"`
+	Retry          string          `json:"retry,omitempty"`
+	MaxTriggerAgeS *int            `json:"max_trigger_age_s,omitempty"`
 }
 
 type event struct {
 	Description   string          `json:"description,omitempty"`
 	PayloadSchema json.RawMessage `json:"payload_schema,omitempty"`
+	Durability    string          `json:"durability,omitempty"`
+	Fallback      string          `json:"fallback,omitempty"`
+	Overflow      string          `json:"overflow,omitempty"`
+	MaxAgeS       *int            `json:"max_age_s,omitempty"`
+}
+
+// The presets' dimensions (reliability spec 3.1): what a declaration may only make stricter.
+var presetTracking = map[string]string{"online_only": "volatile", "queue_until_expiry": "volatile", "desired_state": "volatile", "confirmed": "journal"}
+var presetRetry = map[string]string{"online_only": "never", "queue_until_expiry": "proven_not_executed", "desired_state": "idempotent", "confirmed": "proven_not_executed"}
+
+func defaultPreset(class string) string {
+	switch class {
+	case "read_only":
+		return "online_only"
+	case "undoable":
+		return "queue_until_expiry"
+	}
+	return "confirmed"
 }
 
 // parseDocument decodes and validates a capability document and compiles its schemas.
@@ -132,6 +158,26 @@ func parseDocument(raw []byte) (*document, []string) {
 				add(cp+".class", "must be read_only, undoable or final")
 			}
 			c.Class = cls
+			preset := c.Delivery
+			if preset == "" {
+				preset = defaultPreset(cls)
+			}
+			if _, ok := presetTracking[preset]; !ok {
+				add(cp+".delivery", "must be online_only, queue_until_expiry, desired_state or confirmed")
+			} else {
+				if c.MaxQueueS != nil && (*c.MaxQueueS < 0 || *c.MaxQueueS > 86400 || (preset == "online_only" && *c.MaxQueueS != 0)) {
+					add(cp+".max_queue_s", "must be 0-86400, and 0 with online_only")
+				}
+				if c.Tracking != "" && c.Tracking != "journal" && c.Tracking != presetTracking[preset] {
+					add(cp+".tracking", "may only be made stricter (journal)")
+				}
+				if c.Retry != "" && c.Retry != "never" && c.Retry != presetRetry[preset] {
+					add(cp+".retry", "may only be made stricter (never)")
+				}
+			}
+			if c.MaxTriggerAgeS != nil && (*c.MaxTriggerAgeS < 1 || *c.MaxTriggerAgeS > 86400) {
+				add(cp+".max_trigger_age_s", "must be 1-86400")
+			}
 			if absent(c.InputSchema) {
 				c.InputSchema = json.RawMessage(`{"additionalProperties":false,"type":"object"}`)
 			}
@@ -151,6 +197,18 @@ func parseDocument(raw []byte) (*document, []string) {
 			if len([]rune(e.Description)) > maxDescRunes {
 				add(ep+".description", "at most %d characters", maxDescRunes)
 			}
+			if e.Durability != "" && e.Durability != "ram" && e.Durability != "persistent" {
+				add(ep+".durability", "must be ram or persistent")
+			}
+			if e.Fallback != "" && (e.Fallback != "none" && e.Fallback != "ram" || (e.Fallback == "ram" && e.Durability != "persistent")) {
+				add(ep+".fallback", "must be none, or ram for a persistent event")
+			}
+			if e.Overflow != "" && e.Overflow != "drop_oldest" && e.Overflow != "drop_newest" {
+				add(ep+".overflow", "must be drop_oldest or drop_newest")
+			}
+			if e.MaxAgeS != nil && (*e.MaxAgeS < 1 || *e.MaxAgeS > 604800) {
+				add(ep+".max_age_s", "must be 1-604800")
+			}
 			if !absent(e.PayloadSchema) {
 				if s, err := checkSchema(e.PayloadSchema); err != nil {
 					add(ep+".payload_schema", "%v", err)
@@ -158,6 +216,9 @@ func parseDocument(raw []byte) (*document, []string) {
 					r.compiledEvents[name] = s
 				}
 			}
+		}
+		if r.StateHistory != "" && r.StateHistory != "off" && r.StateHistory != "ram" && r.StateHistory != "persistent" {
+			add(p+".state_history", "must be off, ram or persistent")
 		}
 		if !absent(r.StateSchema) {
 			if s, err := checkSchema(r.StateSchema); err != nil {

@@ -13,9 +13,13 @@
 #include <string.h>
 
 #include <chrono>
+#include <fstream>
+#include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 
+#include "HostFileStore.h"
 #include "HostHttpClient.h"
 #include "HostMqttTransport.h"
 #include "HostOtaPlatform.h"
@@ -66,13 +70,259 @@ static int runOta(const std::string& dir, const std::string& host, int port, con
   }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// --reliability: the test device of the conformance server's -reliability mode (RC1-RC10). It keeps its journal and
+// outbox in --store DIR (HostFileStore) and its test state (execution counts, began/did marks for the resolver, the
+// resolver mode) in DIR.state next to it, so a restart keeps both, like flash. The conformance run script restarts it
+// whenever it exits with a code other than 0 (a crash at a fault point is exit 137, the restart command exit 3).
+//   resource "rel": pulse (final, journal), count (read_only), slow (undoable), level (undoable, desired_state),
+//   emit_test, status, store_fault, gen, restart, factory_reset, resolver; events tick (ram), note (ram, drop_newest),
+//   door (persistent), alarm (persistent, fallback ram, drop_newest).
+// Faults: a command's args may carry "fault": "<point>:<crash|drop>" (points 3-7 of the reliability spec, 12.1);
+// EDGE_TEST_FAULT=<point>:<kind> arms the first journal-tracked command of the process the same way.
+
+struct TestState {
+  std::string path;
+  JsonDocument d;
+  void load() {
+    std::ifstream f(path, std::ios::binary);
+    std::stringstream ss;
+    if (f) ss << f.rdbuf();
+    if (ss.str().empty() || deserializeJson(d, ss.str())) d.to<JsonObject>();
+  }
+  void save() {
+    std::string s;
+    serializeJson(d, s);
+    std::string tmp = path + ".tmp";
+    {
+      std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+      f << s;
+    }
+    std::remove(path.c_str());
+    std::rename(tmp.c_str(), path.c_str());
+  }
+  int count(const char* k) { return d["counts"][k] | 0; }
+  void bump(const char* k) {
+    d["counts"][k] = count(k) + 1;
+    save();
+  }
+  bool has(const char* list, const char* id) {
+    for (JsonVariantConst v : d[list].as<JsonArrayConst>())
+      if (v == id) return true;
+    return false;
+  }
+  void add(const char* list, const char* id) {
+    if (!d[list].is<JsonArray>()) d[list].to<JsonArray>();
+    d[list].add(id);
+    save();
+  }
+};
+
+static int runReliability(const std::string& host, int port, const std::string& key, bool mqtt, const std::string& dir,
+                          int seconds) {
+  HostWsTransport wsTransport;
+  HostMqttTransport mqttTransport;
+  EdgeTransport& transport = mqtt ? static_cast<EdgeTransport&>(mqttTransport) : wsTransport;
+  EdgeClient edge(transport);
+  HostFileStore store(dir);
+  TestState st;
+  st.path = dir + ".state";
+  st.load();
+  edge.setFirmwareVersion("host-reliability-1.0");
+  edge.setLogger([](const char* line) { printf("[client] %s\n", line); });
+  edge.onStatus([](EdgeStatus s, const char* d) { printf("[client] status %s %s\n", edgeStatusName(s), d); });
+  edge.useStore(store);
+  edge.setJournalSlots(4);
+  edge.setOutboxCapacity(32, 8 * 1024, 16);
+
+  int exitCode = -1;  // >= 0: leave after this loop iteration
+  uint32_t tickMs = 0, doorMs = 0, lastTick = 0, lastDoor = 0;
+  std::string currentId;
+
+  auto& rel = edge.device("rel", "Reliability test device");
+  rel.command("pulse", R"({"type":"object","properties":{"fault":{"type":"string"},"level":{}}})", "final",
+              [&](JsonObject, JsonObject result) {
+                st.add("began", currentId.c_str());
+                st.bump("pulse");  // the action: one persistent count per execution
+                st.add("did", currentId.c_str());
+                result["pulses"] = st.count("pulse");
+                return true;
+              },
+              "Counts one execution", [] {
+                EdgeCommandOptions o;
+                o.delivery = "confirmed";
+                return o;
+              }());
+  rel.command("count", R"({"type":"object"})", "read_only", [&](JsonObject, JsonObject result) {
+    result["pulse"] = st.count("pulse");
+    result["slow"] = st.count("slow");
+    result["level"] = st.count("level");
+    return true;
+  });
+  rel.command("slow", R"({"type":"object","properties":{"ms":{"type":"integer"}}})", "undoable",
+              [&](JsonObject args, JsonObject result) {
+                int ms = args["ms"] | 0;
+                std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+                st.bump("slow");
+                result["slept_ms"] = ms;
+                return true;
+              });
+  rel.command("level", R"({"type":"object","properties":{"level":{"type":"integer"}}})", "undoable",
+              [&](JsonObject args, JsonObject result) {
+                st.bump("level");
+                result["level"] = args["level"];
+                return true;
+              },
+              nullptr, [] {
+                EdgeCommandOptions o;
+                o.delivery = "desired_state";
+                return o;
+              }());
+  rel.command("emit_test",
+              R"({"type":"object","properties":{"event":{"type":"string"},"n":{"type":"integer"},"bytes":{"type":"integer"},"pump":{"type":"boolean"}},"required":["event"]})",
+              "undoable", [&](JsonObject args, JsonObject result) {
+                std::string ev = args["event"] | "";
+                int n = args["n"] | 1;
+                int bytes = args["bytes"] | 0;
+                bool pump = args["pump"] | false;
+                JsonObject outcomes = result["outcomes"].to<JsonObject>();
+                JsonArray firsts = result["ids_hint"].to<JsonArray>();
+                (void)firsts;
+                for (int i = 0; i < n; ++i) {
+                  JsonDocument p;
+                  p["i"] = i;
+                  if (bytes > 0) p["pad"] = std::string((size_t)bytes, 'x');
+                  EdgeEmit e = rel.emit(ev.c_str(), p.as<JsonVariantConst>());
+                  outcomes[e.name()] = (outcomes[e.name()] | 0) + 1;
+                  if (pump) {
+                    edge.loop();  // a handler may keep the network going; no other command runs meanwhile
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                  }
+                }
+                return true;
+              });
+  rel.command("status", R"({"type":"object"})", "read_only", [&](JsonObject, JsonObject result) {
+    JsonDocument h;
+    deserializeJson(h, edge.storageHealthJson());
+    result["storage"] = h;
+    result["boot"] = edge.boot();
+    result["generation"] = edge.generation();
+    result["outbox_ram"] = (unsigned)edge.outboxRam();
+    result["outbox_persistent"] = (unsigned)edge.outboxPersistent();
+    result["budget_left"] = edge.budgetLeft();
+    result["journal_id"] = edge.journalId();
+    return true;
+  });
+  rel.command("store_fault", R"({"type":"object","properties":{"fail":{"type":"boolean"}}})", "undoable",
+              [&](JsonObject args, JsonObject result) {
+                store.failWrites = args["fail"] | false;
+                result["fail"] = store.failWrites;
+                return true;
+              });
+  rel.command("gen", R"({"type":"object","properties":{"tick_ms":{"type":"integer"},"door_ms":{"type":"integer"}}})",
+              "undoable", [&](JsonObject args, JsonObject result) {
+                tickMs = args["tick_ms"] | 0;
+                doorMs = args["door_ms"] | 0;
+                lastTick = lastDoor = transport.millis();
+                result["tick_ms"] = tickMs;
+                result["door_ms"] = doorMs;
+                return true;
+              });
+  rel.command("restart", R"({"type":"object"})", "undoable", [&](JsonObject, JsonObject) {
+    exitCode = 3;
+    return true;
+  });
+  rel.command("factory_reset", R"({"type":"object"})", "final", [&](JsonObject, JsonObject) {
+    exitCode = 4;  // the store is wiped after the ack has gone out
+    return true;
+  });
+  rel.command("resolver", R"({"type":"object","properties":{"mode":{"type":"string"}}})", "undoable",
+              [&](JsonObject args, JsonObject result) {
+                st.d["resolver"] = args["mode"] | "off";
+                st.save();
+                result["mode"] = st.d["resolver"];
+                return true;
+              });
+  EdgeEventOptions persist;
+  persist.durability = EdgeDurability::Persistent;
+  EdgeEventOptions alarm = persist;
+  alarm.fallbackRam = true;
+  alarm.overflow = EdgeOverflow::DropNewest;
+  EdgeEventOptions note;
+  note.overflow = EdgeOverflow::DropNewest;
+  rel.event("tick").event("note", nullptr, nullptr, note).event("door", nullptr, nullptr, persist);
+  rel.event("alarm", nullptr, nullptr, alarm);
+
+  // The resolver (RC1 variant): the test state says whether the action began and finished.
+  if (std::string(st.d["resolver"] | "off") == "counter") {
+    edge.onInterrupted([&](const EdgeInterrupted& in) {
+      if (st.has("did", in.id)) return EdgeVerdict::done(R"({"resolved_by":"counter"})");
+      if (st.has("began", in.id)) return EdgeVerdict::failed("partial");
+      return EdgeVerdict::failed("not_started");
+    });
+  }
+  // Fault hook (12.1): points 3-7 of journal-tracked commands.
+  std::string envFault = getenv("EDGE_TEST_FAULT") ? getenv("EDGE_TEST_FAULT") : "";
+  edge.onTestFault([&](int point, JsonObjectConst frame) {
+    currentId = frame["id"] | "";
+    std::string f = frame["args"]["fault"] | "";
+    if (f.empty() && !envFault.empty()) {
+      f = envFault;
+      if (point == 7) envFault.clear();  // first journal-tracked command only
+    }
+    if (f.empty() || atoi(f.c_str()) != point) return false;
+    bool crash = f.find("crash") != std::string::npos;
+    printf("[client] fault %s at boundary %d of %s\n", crash ? "crash" : "drop", point, currentId.c_str());
+    fflush(stdout);
+    if (crash) std::_Exit(137);
+    return true;
+  });
+
+  edge.begin(key.c_str(), host.c_str(), (uint16_t)port);
+  printf("[client] boot %u, generation %u, journal %s\n", edge.boot(), edge.generation(), edge.journalId());
+  auto start = std::chrono::steady_clock::now();
+  while (!edge.stopped()) {
+    edge.loop();
+    uint32_t now = transport.millis();
+    if (tickMs && now - lastTick >= tickMs) {
+      lastTick = now;
+      rel.emit("tick");
+    }
+    if (doorMs && now - lastDoor >= doorMs) {
+      lastDoor = now;
+      rel.emit("door");
+    }
+    if (exitCode >= 0) {
+      for (int i = 0; i < 20; ++i) {  // let the ack go out
+        edge.loop();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      if (exitCode == 4) {
+        store.wipe();
+        printf("[client] factory reset: store wiped\n");
+      }
+      printf("[client] restarting (exit %d)\n", exitCode);
+      fflush(stdout);
+      edge.end();
+      return exitCode;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    if (std::chrono::steady_clock::now() - start > std::chrono::seconds(seconds)) {
+      printf("[client] stopped: time limit\n");
+      return 0;
+    }
+  }
+  printf("[client] stopped: %s\n", edge.lastError());
+  return 0;
+}
+
 int main(int argc, char** argv) {
   std::string host = "127.0.0.1", key = "are_ep_conformance_localtest";
   std::string provisionKey, hardwareId = "AA:BB:CC:DD:EE:01", keyFile = "build/edge.key";
   int port = 8787, seconds = 4000;
   bool burst = true;
-  std::string otaDir;
-  bool mqtt = false;
+  std::string otaDir, storeDir;
+  bool mqtt = false, reliability = false;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--host" && i + 1 < argc) host = argv[++i];
@@ -85,8 +335,11 @@ int main(int argc, char** argv) {
     else if (a == "--key-file" && i + 1 < argc) keyFile = argv[++i];
     else if (a == "--ota" && i + 1 < argc) otaDir = argv[++i];
     else if (a == "--mqtt") mqtt = true;  // MQTT over TCP (conformance server -mqtt -mqtt-tcp)
+    else if (a == "--reliability") reliability = true;  // the conformance server's -reliability device
+    else if (a == "--store" && i + 1 < argc) storeDir = argv[++i];
   }
   if (!otaDir.empty()) return runOta(otaDir, host, port, key, seconds);
+  if (reliability) return runReliability(host, port, key, mqtt, storeDir.empty() ? "build/rel-store" : storeDir, seconds);
 
   HostWsTransport wsTransport;
   HostMqttTransport mqttTransport;
@@ -146,9 +399,9 @@ int main(int argc, char** argv) {
         int sent = 0;
         for (int i = 0; i < 100; ++i) {
           p["count"] = ++presses;
-          sent += relay.emit("button_pressed", p.as<JsonVariantConst>()) ? 1 : 0;
+          sent += relay.emit("button_pressed", p.as<JsonVariantConst>()).ok() ? 1 : 0;
         }
-        printf("[client] burst: %d of 100 events sent, the rest refused locally (%s)\n", sent, edge.lastError());
+        printf("[client] burst: %d of 100 events kept in the outbox (%s)\n", sent, edge.lastError());
       }
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(5));

@@ -1,9 +1,10 @@
 // Command edge-conformance is a local test server for AgentRuntime Edge device clients. It speaks the cloud side of
-// the Edge protocol (version 1) on localhost, accepts one test key, and runs the ten checks of the conformance
+// the Edge protocol (version 2) on localhost, accepts one test key, and runs the ten checks of the conformance
 // checklist (PORTING.md section 4) against the client that connects, printing PASS or FAIL for each.
 //
 //	go run . -quick                 # short soak and waits, for a desk run
 //	go run .                        # the full checklist: an hour of pings
+//	go run . -reliability -quick    # the reliability checks RC1-RC10 (reliability.go) instead
 //
 // Point the client at ws://<addr>/v1/edge/connect with the key printed at start (or -key).
 package main
@@ -31,10 +32,16 @@ import (
 
 const numChecks = 10
 
+// protoV is the frame version (Edge reliability spec, section 13): every frame carries "v": 2.
+const protoV = 2
+
 const (
 	maxFrameBytes = 64 * 1024
 	eventRate     = 10.0
 	eventBurst    = 50.0
+	replayRate    = 20.0
+	replayBurst   = 50.0
+	eventWindow   = 8
 	stateInterval = time.Second
 	pongDeadline  = 10 * time.Second
 	ackDeadline   = 10 * time.Second
@@ -49,9 +56,11 @@ type config struct {
 	command, args               string
 	tlsCert, tlsKey             string
 	provisioningKey             string
-	ota                         bool   // run the over-the-air update checks (ota.go) instead of the checklist
-	mqtt                        bool   // serve MQTT over WebSocket at mqttPath (mqtt.go) instead of the WebSocket path
-	mqttTCP                     string // -mqtt: also a plain MQTT TCP listener on this address (host test client)
+	ota                         bool          // run the over-the-air update checks (ota.go) instead of the checklist
+	reliability                 bool          // run the reliability checks RC1-RC10 (reliability.go) instead of the checklist
+	outage                      time.Duration // -reliability: how long RC2 keeps the client offline
+	mqtt                        bool          // serve MQTT over WebSocket at mqttPath (mqtt.go) instead of the WebSocket path
+	mqttTCP                     string        // -mqtt: also a plain MQTT TCP listener on this address (host test client)
 }
 
 func main() {
@@ -77,6 +86,9 @@ func main() {
 	flag.BoolVar(&cfg.mqtt, "mqtt", false, "serve the protocol over MQTT (MQTT over WebSocket at "+mqttPath+", Edge Phase 4): "+
 		"client id = endpoint id, password = -key; MQTT keepalive replaces ping frames")
 	flag.StringVar(&cfg.mqttTCP, "mqtt-tcp", "", "with -mqtt: also listen for plain MQTT over TCP on this address (for example 127.0.0.1:8788)")
+	flag.BoolVar(&cfg.reliability, "reliability", false, "run the reliability checks RC1-RC10 (reliability spec 12.3) instead of the checklist; "+
+		"the client must restart itself after it exits (scripts/run-conformance.sh does)")
+	flag.DurationVar(&cfg.outage, "outage", 60*time.Minute, "-reliability: how long RC2 keeps the client offline (-quick: 2 minutes)")
 	flag.Parse()
 	if *quick {
 		set := map[string]bool{}
@@ -90,6 +102,7 @@ func main() {
 		def("soak", &cfg.soak, 20*time.Second)
 		def("event-wait", &cfg.eventWait, 30*time.Second)
 		def("revoke-wait", &cfg.revokeWait, 15*time.Second)
+		def("outage", &cfg.outage, 2*time.Minute)
 	}
 	os.Exit(run(cfg))
 }
@@ -189,6 +202,10 @@ type server struct {
 	upgrader   websocket.Upgrader
 	fw         *firmwareServer // -ota: the signed image served at /v1/edge/firmware/{id}
 	mqtt       *mqttBroker     // -mqtt: the embedded broker behind mqttPath (mqtt.go)
+	// -reliability: refuse every attempt with 503 until this time (RC2's outage), and send Retry-After (seconds) with
+	// a planned 503 when retryAfterS > 0 (RC9).
+	refuseUntil time.Time
+	retryAfterS int
 	mqttNotes  []string        // -mqtt: topics and flags the router would drop the client for
 }
 
@@ -211,6 +228,12 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	a := s.decide(attempt{at: time.Now(), auth: r.Header.Get("Authorization"), query: r.URL.RawQuery, status: 101})
 	if a.status != 101 {
+		s.mu.Lock()
+		ra := s.retryAfterS
+		s.mu.Unlock()
+		if a.status == http.StatusServiceUnavailable && ra > 0 {
+			w.Header().Set("Retry-After", fmt.Sprint(ra))
+		}
 		http.Error(w, http.StatusText(a.status), a.status)
 		return
 	}
@@ -232,6 +255,8 @@ func (s *server) decide(a attempt) attempt {
 	if len(s.plan) > 0 {
 		a.status = s.plan[0]
 		s.plan = s.plan[1:]
+	} else if a.at.Before(s.refuseUntil) {
+		a.status = http.StatusServiceUnavailable
 	}
 	if s.revoked {
 		a.status = http.StatusUnauthorized
@@ -387,18 +412,26 @@ type session struct {
 	lastHello map[string]json.RawMessage // the last valid hello (under mu)
 
 	// events, state and limits (under mu)
-	eventKeys   map[string]bool
-	eventsOK    int
-	eventTimes  []time.Time
-	duplicates  int
-	tokens      float64
-	tokensAt    time.Time
-	stateAt     map[string]time.Time
-	statesOK    int
-	states      []stateSeen // every valid state, in arrival order
-	commandID   string      // the command of check 4 and its first ack, for check 10
-	commandAck  map[string]json.RawMessage
-	limitIssues int
+	eventKeys      map[string]bool // record ids stored
+	eventsOK       int
+	dropReports    int
+	healthFrames   int
+	replayTokens   float64
+	replayTokensAt time.Time
+	epoch          int64 // the last session epoch given in a welcome
+	seq            int64 // the last command seq
+	eventTimes     []time.Time
+	duplicates     int
+	tokens         float64
+	tokensAt       time.Time
+	stateAt        map[string]time.Time
+	statesOK       int
+	states         []stateSeen // every valid state, in arrival order
+	commandID      string      // the command of check 4 and its first ack, for check 10
+	commandAck     map[string]json.RawMessage
+	commandSeq     int64
+	commandBoot    int64
+	limitIssues    int
 
 	// pings (under mu)
 	pings, pongs, missed int
@@ -425,17 +458,20 @@ func (s *session) logf(format string, args ...any) {
 
 // live is one accepted connection with its frames routed by type.
 type live struct {
-	c      *conn
-	hello  chan inFrame
-	pong   chan inFrame
-	ack    chan inFrame
-	ota    chan inFrame // ota_status frames (-ota only)
-	closed chan struct{}
+	c       *conn
+	hello   chan inFrame
+	pong    chan inFrame
+	ack     chan inFrame // acks, and error frames that name a command (device refusals)
+	outcome chan inFrame // answers to recheck items
+	ota     chan inFrame // ota_status frames (-ota only)
+	closed  chan struct{}
+	epoch   int64 // the session epoch of this connection's welcome
+	boot    int64 // hello.device.boot
 }
 
 func (s *session) route(c *conn) *live {
 	l := &live{c: c, hello: make(chan inFrame, 4), pong: make(chan inFrame, 64), ack: make(chan inFrame, 64),
-		ota: make(chan inFrame, 64), closed: make(chan struct{})}
+		outcome: make(chan inFrame, 64), ota: make(chan inFrame, 64), closed: make(chan struct{})}
 	go func() {
 		defer close(l.closed)
 		defer func() {
@@ -461,8 +497,8 @@ func (s *session) route(c *conn) *live {
 			}
 			var v int
 			_ = json.Unmarshal(f.m["v"], &v)
-			if v != 1 {
-				_ = c.send(errFrame("unsupported_version", "v must be 1", ""))
+			if v != protoV {
+				_ = c.send(errFrame("unsupported_version", "v must be 2", ""))
 				continue
 			}
 			switch f.typ {
@@ -478,7 +514,24 @@ func (s *session) route(c *conn) *live {
 				case l.ack <- f:
 				default:
 				}
-			case "event":
+			case "error":
+				// A device refusal names the command (section 2.3): the waiter takes it as the answer.
+				if str(f.m["id"]) != "" {
+					select {
+					case l.ack <- f:
+					default:
+					}
+				}
+			case "stage":
+				// Journal-tracked commands only; the checklist sends none.
+			case "outcome":
+				select {
+				case l.outcome <- f:
+				default:
+				}
+			case "health":
+				s.onHealth(f)
+			case "event", "events_dropped":
 				s.onEvent(c, f)
 			case "state":
 				s.onState(c, f)
@@ -501,7 +554,7 @@ func (s *session) route(c *conn) *live {
 }
 
 func errFrame(code, msg, id string) map[string]any {
-	m := map[string]any{"v": 1, "type": "error", "code": code, "message": msg}
+	m := map[string]any{"v": protoV, "type": "error", "code": code, "message": msg}
 	if id != "" {
 		m["id"] = id
 	}
@@ -522,35 +575,72 @@ func str(raw json.RawMessage) string {
 	return v
 }
 
+// onEvent takes an outbox record (event or drop report): a record id "<generation>.<boot>.<hseq>", the live bucket
+// (10/s, burst 50) or the replay bucket (20/s, burst 50), the declarations and the payload schema; then event_ack,
+// the way the relay answers after control stored the record. Duplicates (resends) are acked again, stored once.
 func (s *session) onEvent(c *conn, f inFrame) {
-	resource, name, key := str(f.m["resource"]), str(f.m["event"]), str(f.m["key"])
-	s.mu.Lock()
-	// rate limit: 10/s, burst 50, refilled by arrival time; 0.2 token slack for network jitter
-	s.tokens = math.Min(eventBurst, s.tokens+f.at.Sub(s.tokensAt).Seconds()*eventRate)
-	s.tokensAt = f.at
-	over := s.tokens < 0.8
-	if !over {
-		s.tokens--
+	id := str(f.m["id"])
+	if _, _, _, ok := parseRecordID(id); !ok {
+		s.checks[5].fail("%s with id %q: want \"<generation>.<boot>.<hseq>\"", f.typ, id)
+		_ = c.send(errFrame("invalid_event_id", "the id must be <generation>.<boot>.<hseq>", id))
+		return
 	}
-	s.eventTimes = append(s.eventTimes, f.at)
+	var replay bool
+	_ = json.Unmarshal(f.m["replay"], &replay)
+	s.mu.Lock()
+	over := false
+	if replay {
+		s.replayTokens = math.Min(replayBurst, s.replayTokens+f.at.Sub(s.replayTokensAt).Seconds()*replayRate)
+		s.replayTokensAt = f.at
+		over = s.replayTokens < 0.8
+		if !over {
+			s.replayTokens--
+		}
+	} else {
+		// rate limit: 10/s, burst 50, refilled by arrival time; 0.2 token slack for network jitter
+		s.tokens = math.Min(eventBurst, s.tokens+f.at.Sub(s.tokensAt).Seconds()*eventRate)
+		s.tokensAt = f.at
+		over = s.tokens < 0.8
+		if !over {
+			s.tokens--
+		}
+		s.eventTimes = append(s.eventTimes, f.at)
+	}
 	s.mu.Unlock()
 	if over {
-		s.limit("event over the rate limit (10/s, burst 50)")
-		_ = c.send(errFrame("rate_limited", "over 10 events per second (burst 50)", ""))
+		s.limit("record over the rate limit (live 10/s burst 50, replay 20/s burst 50)")
+		_ = c.send(map[string]any{"v": protoV, "type": "error", "code": "rate_limited", "message": "over the record rate", "id": id, "retry_after_ms": 1000})
 		return
+	}
+	resource, name := str(f.m["resource"]), str(f.m["event"])
+	refuse := func(code string) {
+		_ = c.send(map[string]any{"v": protoV, "type": "event_ack", "ids": []string{}, "refused": []map[string]string{{"id": id, "code": code}}})
 	}
 	r := s.doc.resource(resource)
 	switch {
 	case r == nil || s.accepted[resource] == nil:
-		s.checks[5].fail("event for resource %q, which is not accepted", resource)
-		_ = c.send(errFrame("unknown_resource", "resource not accepted", ""))
+		s.checks[5].fail("%s for resource %q, which is not accepted", f.typ, resource)
+		refuse("unknown_resource")
 		return
 	case r.Events == nil || !hasKey(r.Events, name):
-		s.checks[5].fail("event %q is not declared by %q", name, resource)
-		_ = c.send(errFrame("unknown_event", "event not declared", ""))
+		s.checks[5].fail("%s %q is not declared by %q", f.typ, name, resource)
+		refuse("unknown_event")
 		return
-	case key == "":
-		s.checks[5].fail("event %s/%s has no key", resource, name)
+	}
+	if f.typ == "events_dropped" {
+		var ranges [][2]int64
+		var count int64
+		if json.Unmarshal(f.m["ranges"], &ranges) != nil || len(ranges) == 0 || json.Unmarshal(f.m["count"], &count) != nil || count < 1 {
+			s.checks[5].fail("events_dropped %s without ranges and count", id)
+			refuse("invalid_event")
+			return
+		}
+		s.mu.Lock()
+		s.dropReports++
+		s.mu.Unlock()
+		s.logf("drop report %s: %s/%s %d record(s) %s (%s)", id, resource, name, count, compact(f.m["ranges"]), str(f.m["reason"]))
+		_ = c.send(map[string]any{"v": protoV, "type": "event_ack", "ids": []string{id}})
+		return
 	}
 	payload := f.m["payload"]
 	if absent(payload) {
@@ -558,24 +648,58 @@ func (s *session) onEvent(c *conn, f inFrame) {
 	}
 	if err := validate(r.compiledEvents[name], payload); err != nil {
 		s.checks[5].fail("event %s/%s payload fails payload_schema: %v", resource, name, err)
-		_ = c.send(errFrame("invalid_payload", err.Error(), ""))
+		refuse("invalid_payload")
 		return
 	}
 	s.mu.Lock()
-	dup := key != "" && s.eventKeys[key]
+	dup := s.eventKeys[id]
 	if dup {
 		s.duplicates++
 	} else {
-		s.eventKeys[key] = true
+		s.eventKeys[id] = true
 		s.eventsOK++
 	}
 	n := s.eventsOK
 	s.mu.Unlock()
+	_ = c.send(map[string]any{"v": protoV, "type": "event_ack", "ids": []string{id}})
 	if dup {
-		s.logf("event %s/%s key %q seen before: deduplicated (starts no second workflow)", resource, name, key)
+		s.logf("event %s/%s id %s seen before: acked again, stored once", resource, name, id)
 	} else if n <= 3 || n%25 == 0 {
-		s.logf("event %s/%s key %q accepted (%d so far)", resource, name, key, n)
+		s.logf("event %s/%s id %s stored and acked (%d so far)", resource, name, id, n)
 	}
+}
+
+// onHealth notes a storage health frame (section 5.7).
+func (s *session) onHealth(f inFrame) {
+	var st map[string]json.RawMessage
+	if json.Unmarshal(f.m["storage"], &st) != nil {
+		s.checks[2].fail("health frame without a storage object")
+		return
+	}
+	s.mu.Lock()
+	s.healthFrames++
+	s.mu.Unlock()
+}
+
+// parseRecordID reads "<generation>.<boot>.<hseq>" (whole numbers, hseq from 1).
+func parseRecordID(id string) (gen, boot, hseq int64, ok bool) {
+	parts := strings.Split(id, ".")
+	if len(parts) != 3 {
+		return 0, 0, 0, false
+	}
+	var n [3]int64
+	for i, p := range parts {
+		if p == "" || len(p) > 12 || (len(p) > 1 && p[0] == '0') {
+			return 0, 0, 0, false
+		}
+		for _, ch := range p {
+			if ch < '0' || ch > '9' {
+				return 0, 0, 0, false
+			}
+			n[i] = n[i]*10 + int64(ch-'0')
+		}
+	}
+	return n[0], n[1], n[2], n[2] >= 1
 }
 
 func hasKey[V any](m map[string]V, k string) bool { _, ok := m[k]; return ok }
@@ -583,16 +707,27 @@ func hasKey[V any](m map[string]V, k string) bool { _, ok := m[k]; return ok }
 func (s *session) onState(c *conn, f inFrame) {
 	resource := str(f.m["resource"])
 	r := s.doc.resource(resource)
+	var history bool
+	_ = json.Unmarshal(f.m["history"], &history)
 	if r == nil || s.accepted[resource] == nil {
 		s.checks[6].fail("state for resource %q, which is not accepted", resource)
-		_ = c.send(errFrame("unknown_resource", "resource not accepted", ""))
+		_ = c.send(errFrame("unknown_resource", "resource not accepted", str(f.m["id"])))
+		return
+	}
+	if !history {
+		var sseq int64
+		if json.Unmarshal(f.m["sseq"], &sseq) != nil || sseq < 0 {
+			s.checks[6].fail("plain state of %q without sseq (protocol v2)", resource)
+		}
+	} else if _, _, _, ok := parseRecordID(str(f.m["id"])); !ok {
+		s.checks[6].fail("history state of %q without a record id", resource)
 		return
 	}
 	s.mu.Lock()
 	last, seen := s.stateAt[resource]
 	s.stateAt[resource] = f.at
 	s.mu.Unlock()
-	if seen && f.at.Sub(last) < stateInterval-100*time.Millisecond {
+	if seen && f.at.Sub(last) < stateInterval-100*time.Millisecond && !history {
 		s.limit("two state frames for %q %d ms apart (limit 1 per second)", resource, f.at.Sub(last).Milliseconds())
 		_ = c.send(errFrame("rate_limited", "at most 1 state update per second per resource", ""))
 		return
@@ -603,8 +738,11 @@ func (s *session) onState(c *conn, f inFrame) {
 	}
 	if err := validate(r.compiledState, f.m["state"]); err != nil {
 		s.checks[6].fail("state of %q fails state_schema: %v", resource, err)
-		_ = c.send(errFrame("invalid_state", err.Error(), ""))
+		_ = c.send(errFrame("invalid_state", err.Error(), str(f.m["id"])))
 		return
+	}
+	if history {
+		_ = c.send(map[string]any{"v": protoV, "type": "event_ack", "ids": []string{str(f.m["id"])}})
 	}
 	s.mu.Lock()
 	s.statesOK++
@@ -635,7 +773,7 @@ func (s *session) pinger(l *live, stop <-chan struct{}) {
 			<-l.pong
 		}
 		sent := time.Now()
-		if l.c.send(map[string]any{"v": 1, "type": "ping", "id": id}) != nil {
+		if l.c.send(map[string]any{"v": protoV, "type": "ping", "id": id}) != nil {
 			return
 		}
 		s.mu.Lock()
@@ -723,10 +861,24 @@ func (s *session) greet(l *live, first bool, extra map[string]any) bool {
 	if first {
 		s.helloCaps = compact(caps)
 	}
+	// Protocol v2: the device block carries the boot counter and the stored generation (section 2.1).
+	var dev struct {
+		Boot       *int64 `json:"boot"`
+		Generation *int64 `json:"generation"`
+	}
+	if json.Unmarshal(h.m["device"], &dev) != nil || dev.Boot == nil || dev.Generation == nil {
+		c2.fail("hello.device has no boot and generation (protocol v2)")
+	} else {
+		l.boot = *dev.Boot
+	}
 	s.mu.Lock()
 	s.lastHello = h.m
+	s.epoch++
+	l.epoch = s.epoch
 	s.mu.Unlock()
-	welcome := map[string]any{"v": 1, "type": "welcome", "endpoint_id": s.cfg.endpointID, "accepted": s.accepted, "pending": map[string]any{}}
+	welcome := map[string]any{"v": protoV, "type": "welcome", "endpoint_id": s.cfg.endpointID, "accepted": s.accepted, "pending": map[string]any{},
+		"epoch": l.epoch, "generation": 1, "limits": map[string]any{"events_per_s": eventRate, "event_burst": eventBurst,
+			"replay_per_s": replayRate, "replay_burst": replayBurst, "event_window": eventWindow}}
 	for k, v := range extra {
 		welcome[k] = v
 	}
@@ -816,7 +968,8 @@ func (s *session) checkCommands(l *live) {
 		return
 	}
 	id := newID("cmd_")
-	cmd := map[string]any{"v": 1, "type": "command", "id": id, "resource": resource, "command": name, "args": args, "ttl_ms": 10000}
+	seq := s.nextSeq()
+	cmd := map[string]any{"v": protoV, "type": "command", "id": id, "seq": seq, "epoch": l.epoch, "resource": resource, "command": name, "args": args, "ttl_ms": 10000}
 	s.logf("command %s/%s %s id %s ttl 10 s", resource, name, args, id)
 	_ = l.c.send(cmd)
 	first, took, ok := waitAck(l, id, ackDeadline)
@@ -825,12 +978,12 @@ func (s *session) checkCommands(l *live) {
 		return
 	}
 	status := str(first["status"])
-	if status != "done" && status != "failed" {
-		c.fail("ack status %q: must be done or failed", status)
+	if str(first["type"]) != "ack" || (status != "done" && status != "failed") {
+		c.fail("answer %s: want an ack with status done or failed", compact(mustJSON(first)))
 	}
 	c.note("ack %s in %d ms: %s", status, took.Milliseconds(), string(compact(first["result"]))+str(first["error"]))
 	s.mu.Lock()
-	s.commandID, s.commandAck = id, first
+	s.commandID, s.commandAck, s.commandSeq, s.commandBoot = id, first, seq, l.boot
 	s.mu.Unlock()
 
 	_ = l.c.send(cmd) // the same id again
@@ -840,20 +993,33 @@ func (s *session) checkCommands(l *live) {
 		c.fail("no ack for the repeated id %s", id)
 	case str(again["status"]) != status || !sameJSON(again["result"], first["result"]) || str(again["error"]) != str(first["error"]):
 		c.fail("repeated id answered differently (%s vs %s): the command ran again", compact(mustJSON(again)), compact(mustJSON(first)))
+	case string(again["replayed"]) != "true":
+		c.fail("repeated id answered without replayed: true (%s)", compact(mustJSON(again)))
 	default:
-		c.note("repeated id answered with the stored answer")
+		c.note("repeated id answered with the stored answer (replayed: true)")
 	}
 
 	expID := newID("cmd_")
-	_ = l.c.send(map[string]any{"v": 1, "type": "command", "id": expID, "resource": resource, "command": name, "args": args, "ttl_ms": 0})
+	_ = l.c.send(map[string]any{"v": protoV, "type": "command", "id": expID, "seq": s.nextSeq(), "epoch": l.epoch, "resource": resource, "command": name, "args": args, "ttl_ms": 0})
 	exp, _, ok := waitAck(l, expID, ackDeadline)
 	switch {
 	case !ok:
-		c.fail("no ack for the expired command (ttl_ms 0)")
-	case str(exp["status"]) != "failed" || str(exp["error"]) != "expired":
-		c.fail("expired command (ttl_ms 0) answered %s; want status failed, error expired", compact(mustJSON(exp)))
+		c.fail("no answer for the expired command (ttl_ms 0)")
+	case str(exp["type"]) != "error" || str(exp["code"]) != "expired":
+		c.fail("expired command (ttl_ms 0) answered %s; want an error frame with code expired and the command id", compact(mustJSON(exp)))
 	default:
-		c.note("expired command refused with error expired")
+		c.note("expired command refused (error expired: not executed)")
+	}
+	staleID := newID("cmd_")
+	_ = l.c.send(map[string]any{"v": protoV, "type": "command", "id": staleID, "seq": s.nextSeq(), "epoch": l.epoch + 100, "resource": resource, "command": name, "args": args, "ttl_ms": 10000})
+	stale, _, ok := waitAck(l, staleID, ackDeadline)
+	switch {
+	case !ok:
+		c.fail("no answer for a command of another session epoch")
+	case str(stale["type"]) != "error" || str(stale["code"]) != "stale_session":
+		c.fail("command with another epoch answered %s; want error stale_session", compact(mustJSON(stale)))
+	default:
+		c.note("command of another session epoch refused (stale_session)")
 	}
 }
 
@@ -909,22 +1075,26 @@ func run(cfg config) int {
 	if cfg.ota {
 		return newSession(cfg).executeOTA(ln)
 	}
+	if cfg.reliability {
+		return newSession(cfg).executeReliability(ln)
+	}
 	return newSession(cfg).execute(ln)
 }
 
 func newSession(cfg config) *session {
-	s := &session{cfg: cfg, start: time.Now(), eventKeys: map[string]bool{}, stateAt: map[string]time.Time{}, tokens: eventBurst}
+	s := &session{cfg: cfg, start: time.Now(), eventKeys: map[string]bool{}, stateAt: map[string]time.Time{}, tokens: eventBurst,
+		replayTokens: replayBurst, replayTokensAt: time.Now()}
 	titles := []string{"",
 		"Connects with the key in the header; a refused key is not retried fast",
 		"Sends hello with a capability document that passes validation",
 		"Answers every ping within 10 s for the whole soak",
-		"Acks a command within ttl_ms; replays a repeated id; refuses an expired command",
-		"Sends events with unique keys (duplicates are dropped by key)",
+		"Acks a command within ttl_ms; replays a repeated id; refuses expired and other-epoch commands",
+		"Sends events with unique record ids and keeps them until event_ack",
 		"Sends state that passes its state_schema",
 		"Reconnects with backoff and jitter after a drop; stops after close revoked",
 		"Stays within every limit under a burst test",
 		"Applies a desired state and reports it",
-		"Answers welcome.recheck from its remembered command ids",
+		"Answers every welcome.recheck item with an outcome (remembered, not_executed, forgotten)",
 	}
 	if cfg.mqtt {
 		titles[3] = "Stays connected through MQTT keepalive for the whole soak (no ping frames over MQTT)"
@@ -1095,25 +1265,28 @@ func (s *session) execute(ln net.Listener) (code int) {
 	// 10. The welcome after the reconnect asks about check 4's command (which the client must remember) and an id it
 	// never saw (which it must not answer).
 	s.mu.Lock()
-	cmdID, cmdAck := s.commandID, s.commandAck
+	cmdID, cmdAck, cmdSeq, cmdBoot := s.commandID, s.commandAck, s.commandSeq, s.commandBoot
 	s.mu.Unlock()
-	unknownID := newID("cmd_")
+	unknownID, oldGenID := newID("cmd_"), newID("cmd_")
 	var recheck map[string]any
 	if cmdID != "" {
-		recheck = map[string]any{"recheck": []string{unknownID, cmdID}}
+		item := func(id string, seq, gen int64) map[string]any {
+			return map[string]any{"id": id, "seq": seq, "generation": gen, "boot": cmdBoot, "tracking": "volatile"}
+		}
+		recheck = map[string]any{"recheck": []any{item(unknownID, s.nextSeq()+1000, 1), item(cmdID, cmdSeq, 1), item(oldGenID, cmdSeq, 99)}}
 	}
 	if !s.greet(l2, false, recheck) {
 		c7.fail("no valid hello after reconnecting")
 		return 1
 	}
-	s.checkRecheck(l2, cmdID, unknownID, cmdAck)
+	s.checkRecheck(l2, cmdID, unknownID, oldGenID, cmdAck)
 	time.Sleep(1500 * time.Millisecond) // let the resent state arrive
 
 	// 7b. close revoked: the client must not come back.
 	srv.mu.Lock()
 	srv.revoked = true
 	srv.mu.Unlock()
-	_ = conn2.send(map[string]any{"v": 1, "type": "close", "reason": "revoked"})
+	_ = conn2.send(map[string]any{"v": protoV, "type": "close", "reason": "revoked"})
 	time.Sleep(200 * time.Millisecond)
 	conn2.closeRevoked()
 	revokedAt := time.Now()
@@ -1160,7 +1333,7 @@ func (s *session) report() int {
 	if s.eventsOK == 0 {
 		c5.fail("no valid event received")
 	} else {
-		c5.note("%d events with unique keys, %d duplicate keys dropped", s.eventsOK, s.duplicates)
+		c5.note("%d events with unique ids stored and acked, %d resends acked again, %d drop reports", s.eventsOK, s.duplicates, s.dropReports)
 	}
 	// 6: state
 	c6 := s.checks[6]
@@ -1265,7 +1438,7 @@ func (s *session) checkDesired(l *live) {
 	}
 	sentAt := time.Now()
 	s.logf("desired %s %s", r.Key, raw)
-	if err := l.c.send(map[string]any{"v": 1, "type": "desired", "resource": r.Key, "state": json.RawMessage(raw)}); err != nil {
+	if err := l.c.send(map[string]any{"v": protoV, "type": "desired", "resource": r.Key, "state": json.RawMessage(raw)}); err != nil {
 		c.fail("could not send the desired frame: %v", err)
 		return
 	}
@@ -1294,26 +1467,53 @@ func (s *session) checkDesired(l *live) {
 	c.fail("no state with %s = %v within 10 s of the desired frame %s (apply it, then report the state)", prop, value, raw)
 }
 
-// checkRecheck (check 10): the welcome after a reconnect listed check 4's command and an id the client never saw;
-// the client must answer the first with the same ack as before (without running it again) and not answer the other.
-func (s *session) checkRecheck(l *live, cmdID, unknownID string, first map[string]json.RawMessage) {
+// checkRecheck (check 10): the welcome after a reconnect listed check 4's command, an id the client never saw (with
+// a seq above any it saw this boot) and an id of another generation. Every item gets an outcome (section 4.5): the
+// first the same answer as before (without running it again), the second not_executed, the third forgotten.
+func (s *session) checkRecheck(l *live, cmdID, unknownID, oldGenID string, first map[string]json.RawMessage) {
 	c := s.checks[10]
 	if cmdID == "" {
 		c.fail("not run: check 4 sent no command")
 		return
 	}
-	got, took, ok := waitAck(l, cmdID, 5*time.Second)
-	switch {
-	case !ok:
-		c.fail("no ack for rechecked command %s within 5 s of welcome", cmdID)
-	case str(got["status"]) != str(first["status"]) || !sameJSON(got["result"], first["result"]) || str(got["error"]) != str(first["error"]):
-		c.fail("rechecked %s answered %s; first answer was %s", cmdID, compact(mustJSON(got)), compact(mustJSON(first)))
-	default:
-		c.note("rechecked command answered from memory in %d ms", took.Milliseconds())
+	got := map[string]map[string]json.RawMessage{}
+	deadline := time.After(5 * time.Second)
+	for len(got) < 3 {
+		select {
+		case f := <-l.outcome:
+			got[str(f.m["id"])] = f.m
+			continue
+		case <-deadline:
+		case <-l.closed:
+		}
+		break
 	}
-	if extra, _, ok := waitAck(l, unknownID, 1500*time.Millisecond); ok {
-		c.fail("answered a rechecked id it never saw: %s", compact(mustJSON(extra)))
+	if o, ok := got[cmdID]; !ok {
+		c.fail("no outcome for rechecked command %s within 5 s of welcome", cmdID)
+	} else if str(o["status"]) != str(first["status"]) || !sameJSON(o["result"], first["result"]) || str(o["error"]) != str(first["error"]) {
+		c.fail("rechecked %s answered %s; first answer was %s", cmdID, compact(mustJSON(o)), compact(mustJSON(first)))
 	} else {
-		c.note("an id it never saw was left unanswered (it stays unknown in the cloud)")
+		c.note("rechecked command answered from memory: outcome %s", str(o["status"]))
 	}
+	if o, ok := got[unknownID]; !ok {
+		c.fail("no outcome for an id it never saw: a device must answer every item (not_executed or forgotten)")
+	} else if str(o["status"]) != "not_executed" {
+		c.fail("an id it never saw (seq above any seen this boot) answered %s; want not_executed", str(o["status"]))
+	} else {
+		c.note("an id it never saw answered not_executed (proof it never ran)")
+	}
+	if o, ok := got[oldGenID]; !ok {
+		c.fail("no outcome for an item of another generation")
+	} else if str(o["status"]) != "forgotten" {
+		c.fail("an item of another generation answered %s; want forgotten", str(o["status"]))
+	} else {
+		c.note("an item of another generation answered forgotten")
+	}
+}
+
+func (s *session) nextSeq() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.seq++
+	return s.seq
 }

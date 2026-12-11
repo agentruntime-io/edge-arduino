@@ -3,7 +3,7 @@
 //   event   button_pressed   (the library gives every event a unique key)
 //   state   {relay}
 // Wokwi: open this folder with the Wokwi extension (wokwi.toml, diagram.json). Type b in the serial monitor to send
-// a burst of 100 events (the library lets 50 through, then 10 per second) for the conformance test.
+// a burst of 100 events (they wait in the outbox and go out at 50 at once, then 10 per second) for the conformance test.
 #include <WiFi.h>
 #include <AgentRuntimeEdge.h>
 

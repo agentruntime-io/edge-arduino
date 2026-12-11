@@ -369,7 +369,7 @@ func (s *session) executeOTA(ln net.Listener) (code int) {
 		Size: int64(len(image)), SHA256: hex.EncodeToString(sum[:]), KeyID: signer.keyID,
 		CreatedAt: time.Now().UTC().Format("2006-01-02T15:04:05Z")}
 	offer := func(id, manifest, sig string) error {
-		return l.c.send(map[string]any{"v": 1, "type": "ota", "id": id, "url": firmwarePath + id, "manifest": manifest,
+		return l.c.send(map[string]any{"v": protoV, "type": "ota", "id": id, "url": firmwarePath + id, "manifest": manifest,
 			"sig": sig, "ttl_ms": 600000})
 	}
 

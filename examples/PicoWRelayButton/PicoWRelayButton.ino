@@ -4,8 +4,11 @@
 //   event   button_pressed   (the library gives every event a unique key)
 //   state   {relay}
 // Wiring: relay module input on GP15 (the on-board LED mirrors it), push button from GP14 to GND.
-// Type b in the serial monitor to send a burst of 100 events (the library lets 50 through, then 10 per second) for
-// the conformance test. Call edge.loop() from one core only (this sketch uses core 0's loop()).
+// Type b in the serial monitor to send a burst of 100 events (they wait in the outbox and go out at 50 at once, then
+// 10 per second) for the conformance test. Call edge.loop() from one core only (this sketch uses core 0's loop()).
+// Journal and persistent events: pick a Tools > Flash Size with FS (for example "2MB (Sketch: 1MB, FS: 1MB)"); the
+// sketch then keeps them on LittleFS. With "no FS" the board runs without them (README, "Reliability").
+#include <LittleFS.h>
 #include <WiFi.h>
 #include <AgentRuntimeEdge.h>
 
@@ -43,6 +46,7 @@ void setup() {
   Serial.printf("wifi: connected, %s\n", WiFi.localIP().toString().c_str());
 
   edge.setLogger([](const char* line) { Serial.println(line); });
+  if (LittleFS.begin()) edge.useFileStore(LittleFS);  // the board menu's FS partition, if there is one
 #ifdef EDGE_TEST_SERVER
   edge.transport().useTls(false);
   edge.begin("are_ep_conformance_localtest", EDGE_TEST_SERVER, 8787);

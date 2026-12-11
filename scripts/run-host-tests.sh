@@ -8,17 +8,24 @@ source "$ROOT/scripts/host-env.sh"
 
 mkdir -p "$ROOT/build"
 "$CXX" $CXXFLAGS -I "$ROOT/src" -I "$ROOT/test/host" -I "$ARDUINOJSON_DIR" \
-  "$ROOT/src/edge/EdgeClient.cpp" "$ROOT/test/host/test_core.cpp" -o "$ROOT/build/test_core$EXE"
+  "$ROOT/src/edge/EdgeClient.cpp" "$ROOT/src/edge/EdgeReliability.cpp" "$ROOT/test/host/test_core.cpp" -o "$ROOT/build/test_core$EXE"
 "$ROOT/build/test_core$EXE" && echo
 
 # The same suite with the 16 KB frame cap the RP2040 (Pico W, Pico 2 W) build uses.
 echo "-- with EDGE_MAX_FRAME_BYTES=16384 (RP2040 default)"
 "$CXX" $CXXFLAGS -DEDGE_MAX_FRAME_BYTES=16384 -I "$ROOT/src" -I "$ROOT/test/host" -I "$ARDUINOJSON_DIR" \
-  "$ROOT/src/edge/EdgeClient.cpp" "$ROOT/test/host/test_core.cpp" -o "$ROOT/build/test_core_16k$EXE"
+  "$ROOT/src/edge/EdgeClient.cpp" "$ROOT/src/edge/EdgeReliability.cpp" "$ROOT/test/host/test_core.cpp" -o "$ROOT/build/test_core_16k$EXE"
 "$ROOT/build/test_core_16k$EXE" && echo
 
+# Reliability (protocol v2): journal, outbox, budget, epoch, generation, health, with a fake clock and store.
+echo "-- reliability"
 "$CXX" $CXXFLAGS -I "$ROOT/src" -I "$ROOT/test/host" -I "$ARDUINOJSON_DIR" \
-  "$ROOT/src/edge/EdgeClient.cpp" "$ROOT/test/host/HostWsTransport.cpp" "$ROOT/test/host/test_transport.cpp" \
+  "$ROOT/src/edge/EdgeClient.cpp" "$ROOT/src/edge/EdgeReliability.cpp" "$ROOT/test/host/test_reliability.cpp" \
+  -o "$ROOT/build/test_reliability$EXE"
+"$ROOT/build/test_reliability$EXE" && echo
+
+"$CXX" $CXXFLAGS -I "$ROOT/src" -I "$ROOT/test/host" -I "$ARDUINOJSON_DIR" \
+  "$ROOT/src/edge/EdgeClient.cpp" "$ROOT/src/edge/EdgeReliability.cpp" "$ROOT/test/host/HostWsTransport.cpp" "$ROOT/test/host/test_transport.cpp" \
   -o "$ROOT/build/test_transport$EXE" $LIBS
 "$ROOT/build/test_transport$EXE" && echo
 
@@ -26,6 +33,6 @@ echo "-- with EDGE_MAX_FRAME_BYTES=16384 (RP2040 default)"
 # host-env.sh, the same API as the ESP32 core).
 echo "-- over-the-air updates"
 "$CXX" $CXXFLAGS -I "$ROOT/src" -I "$ROOT/test/host" -I "$ARDUINOJSON_DIR" -I "$MBEDTLS_INC" \
-  "$ROOT/src/edge/EdgeClient.cpp" "$ROOT/src/edge/EdgeOta.cpp" "$ROOT/src/edge/EdgeOtaManifest.cpp" \
+  "$ROOT/src/edge/EdgeClient.cpp" "$ROOT/src/edge/EdgeReliability.cpp" "$ROOT/src/edge/EdgeOta.cpp" "$ROOT/src/edge/EdgeOtaManifest.cpp" \
   "$ROOT/test/host/test_ota.cpp" "$MBEDTLS_LIB" -o "$ROOT/build/test_ota$EXE" $LIBS $MBEDTLS_LIBS
 "$ROOT/build/test_ota$EXE" "$ROOT/test/vectors/ota_vectors.json"

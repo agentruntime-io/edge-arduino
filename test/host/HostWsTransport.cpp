@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <string.h>
 
 #include <chrono>
@@ -129,6 +130,12 @@ bool HostWsTransport::connect(const char* host, uint16_t port, const char* path,
   int status = 0;
   sscanf(head.c_str(), "HTTP/1.%*d %d", &status);
   if (status != 101) {
+    // A draining router answers 503 with Retry-After (seconds).
+    _retryAfterMs = 0;
+    std::string lower = head;
+    for (auto& ch : lower) ch = (char)tolower((unsigned char)ch);
+    size_t at = lower.find("\r\nretry-after:");
+    if (at != std::string::npos) _retryAfterMs = (uint32_t)atoi(head.c_str() + at + 14) * 1000u;
     fail(status);
     return true;
   }

@@ -99,7 +99,7 @@ func scriptedOTAClient(t *testing.T, addr, key string, acceptBad bool) {
 		return c
 	}
 	status := func(c *websocket.Conn, id, st string, extra ...any) {
-		m := map[string]any{"v": 1, "type": "ota_status", "id": id, "status": st}
+		m := map[string]any{"v": 2, "type": "ota_status", "id": id, "status": st}
 		for i := 0; i+1 < len(extra); i += 2 {
 			m[extra[i].(string)] = extra[i+1]
 		}
@@ -119,10 +119,10 @@ func scriptedOTAClient(t *testing.T, addr, key string, acceptBad bool) {
 		b, _ := io.ReadAll(resp.Body) // a dropped download ends early with an error
 		return b
 	}
-	device := map[string]any{"lib": "scripted/1", "features": []string{"ota"},
+	device := map[string]any{"lib": "scripted/1", "features": []string{"ota"}, "boot": 1, "generation": 0,
 		"ota": map[string]any{"target": "esp32", "product": "pump-ctl", "key_ids": []string{"k_0b9343b0651d6ce5"},
 			"security_version": 1, "slot_bytes": 1310720}}
-	c := dial(map[string]any{"v": 1, "type": "hello", "fw": "1.0.0", "capabilities": doc, "device": device})
+	c := dial(map[string]any{"v": 2, "type": "hello", "fw": "1.0.0", "capabilities": doc, "device": device})
 	if c == nil {
 		return
 	}
@@ -169,7 +169,7 @@ func scriptedOTAClient(t *testing.T, addr, key string, acceptBad bool) {
 	}
 	time.Sleep(200 * time.Millisecond)
 	_ = c.Close()
-	c = dial(map[string]any{"v": 1, "type": "hello", "fw": version, "capabilities": doc, "device": device,
+	c = dial(map[string]any{"v": 2, "type": "hello", "fw": version, "capabilities": doc, "device": device,
 		"ota": map[string]any{"id": okID, "result": "booted"}})
 	if c == nil {
 		return

@@ -28,6 +28,7 @@ class HostWsTransport : public EdgeTransport {
   void close() override;
   uint32_t millis() override;
   uint32_t random32() override;
+  uint32_t retryAfterMs() override { return _retryAfterMs; }
 
  private:
   void parseFrames();
@@ -38,6 +39,7 @@ class HostWsTransport : public EdgeTransport {
   intptr_t _sock = -1;
   bool _open = false;
   int _pendingStatus = -1;  // a failed attempt, reported from poll()
+  uint32_t _retryAfterMs = 0;
   std::string _rx, _fragments;
   TextHandler _onText = nullptr;
   void* _textCtx = nullptr;

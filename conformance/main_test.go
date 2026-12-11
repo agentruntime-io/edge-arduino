@@ -124,7 +124,7 @@ func TestBadClientFails(t *testing.T) {
 	if c == nil {
 		t.Fatal("never connected")
 	}
-	_ = c.WriteJSON(map[string]any{"v": 1, "type": "hello", "fw": "bad-1",
+	_ = c.WriteJSON(map[string]any{"v": 2, "type": "hello", "fw": "bad-1",
 		"capabilities": json.RawMessage(`{"resources":[{"key":"relay1","commands":{"x":{"class":"maybe"}}}]}`)})
 	_, msg, _ := c.ReadMessage()
 	if !strings.Contains(string(msg), "invalid_capabilities") {
@@ -184,5 +184,47 @@ func TestProvisionRoute(t *testing.T) {
 	}
 	if got := s.provisionReport(); got != 0 {
 		t.Fatalf("one good provision reported as a failure")
+	}
+}
+
+func TestParseRecordID(t *testing.T) {
+	good := map[string][3]int64{"1.2.3": {1, 2, 3}, "0.1.1": {0, 1, 1}, "4294967295.7.12": {4294967295, 7, 12}}
+	for id, want := range good {
+		g, b, h, ok := parseRecordID(id)
+		if !ok || [3]int64{g, b, h} != want {
+			t.Errorf("parseRecordID(%q) = %d %d %d %v", id, g, b, h, ok)
+		}
+	}
+	for _, id := range []string{"", "1.2", "1.2.0", "1.2.3.4", "a.b.c", "01.2.3", "1..3", "-1.2.3", "1.2.3 "} {
+		if _, _, _, ok := parseRecordID(id); ok {
+			t.Errorf("parseRecordID(%q) accepted", id)
+		}
+	}
+}
+
+func TestCapabilityDeliveryAndDurability(t *testing.T) {
+	ok := `{"resources":[{"key":"d","commands":{"a":{"class":"final","delivery":"confirmed","max_trigger_age_s":120},
+		"b":{"class":"undoable","delivery":"desired_state","max_queue_s":3600,"tracking":"journal"},
+		"c":{"class":"read_only","retry":"never"}},
+		"events":{"e":{"durability":"persistent","fallback":"ram","overflow":"drop_newest"},"f":{"max_age_s":600}},
+		"state_history":"ram"}]}`
+	if _, problems := parseDocument([]byte(ok)); problems != nil {
+		t.Fatalf("valid document refused: %v", problems)
+	}
+	bad := []string{
+		`{"resources":[{"key":"d","commands":{"a":{"class":"final","delivery":"scheduled"}}}]}`,
+		`{"resources":[{"key":"d","commands":{"a":{"class":"final","tracking":"volatile"}}}]}`,
+		`{"resources":[{"key":"d","commands":{"a":{"class":"read_only","max_queue_s":60}}}]}`,
+		`{"resources":[{"key":"d","commands":{"a":{"class":"undoable","retry":"idempotent"}}}]}`,
+		`{"resources":[{"key":"d","commands":{"a":{"class":"final","max_trigger_age_s":0}}}]}`,
+		`{"resources":[{"key":"d","events":{"e":{"fallback":"ram"}}}]}`,
+		`{"resources":[{"key":"d","events":{"e":{"durability":"disk"}}}]}`,
+		`{"resources":[{"key":"d","events":{"e":{"max_age_s":604801}}}]}`,
+		`{"resources":[{"key":"d","state_history":"always"}]}`,
+	}
+	for _, doc := range bad {
+		if _, problems := parseDocument([]byte(doc)); problems == nil {
+			t.Errorf("accepted %s", doc)
+		}
 	}
 }

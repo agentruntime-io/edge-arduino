@@ -25,6 +25,7 @@ these paths.
 | Free RAM | TLS and buffers | Roughly 40 KB or more for TLS on small chips (estimate; measure per board) |
 | A millisecond timer | Pings, timeouts, `ttl_ms` | No real-time clock or NTP needed |
 | Somewhere to keep the key | It must survive a restart | Flash, a config file, or compiled in for prototypes |
+| Somewhere to keep the journal and the outbox (optional) | Journal-tracked commands and persistent events must survive a restart | A few KB of flash with atomic writes (NVS, LittleFS, a file). Without it the board has no journal and keeps events in RAM only |
 
 **Clock.** Command timeouts use relative milliseconds. With the default Arduino-ESP32 core, TLS does not check
 certificate dates, so an ESP32 needs no synced clock; production firmware may turn on date checks, and then it needs
@@ -35,7 +36,8 @@ before its first TLS connect (10 s cap) and falls back to the firmware's build t
 
 | Part | Files | What it does | Board-specific? |
 |---|---|---|---|
-| **Protocol core** | `src/edge/EdgeClient.h/.cpp` | Builds and checks the capability document, runs `hello`/`welcome`, answers `ping`, dispatches `command` frames to handlers, remembers the last 32 command ids per resource, enforces `ttl_ms`, sends `event` and `state` within the limits, reconnects with backoff and jitter | No (C++17, ArduinoJson 7) |
+| **Protocol core** | `src/edge/EdgeClient.h/.cpp`, `src/edge/EdgeReliability.cpp` | Builds and checks the capability document, runs `hello`/`welcome` with the session epoch, answers `ping`, runs the command receive path (epoch, deadline, dedupe, replay protection, latest-wins, journal), answers rechecks, keeps the event outbox (`emit()` outcomes, budget, overflow, drop reports, replay), sends state, storage health, reconnects with backoff and jitter | No (C++17, ArduinoJson 7) |
+| **Durable store** | `src/edge/EdgeDurableStore.h` (interface, `EdgeMemoryStore`), `src/edge/EdgeNvsStore.*` (ESP32 NVS), `src/edge/EdgeFileStore.*` (LittleFS, ESP32 and RP2040) | Journal header, journal and outbox slots, two counters; every save committed before it returns | Yes, one per kind of flash |
 | **Transport adapter** | `src/edge/EdgeTransport.h` (interface), `src/edge/EdgeEsp32Transport.*`, `src/edge/EdgePicoTransport.*`, `src/edge/EdgeEsp32MqttTransport.*` (MQTT) | Opens the TLS WebSocket with the header (or the MQTT connection with the key as password), sends and receives text frames, reports connect and disconnect, gives the time in milliseconds and random numbers | Yes, one per network stack |
 
 The interface:
@@ -56,15 +58,24 @@ class EdgeTransport {
   virtual void close() = 0;                                      // must not call the disconnect handler
   virtual uint32_t millis() = 0;
   virtual uint32_t random32();                                   // override with a hardware generator
+  virtual uint32_t retryAfterMs() { return 0; }                  // Retry-After of the last refused handshake
+  virtual bool ownsKeepalive() { return false; }                 // true for MQTT
 };
 ```
+
+The store interface (`EdgeDurableStore.h`): `persistent()`, `fileStore()`, `open()`, `loadHeader`/`saveHeader`,
+`loadSlot`/`saveSlot`/`eraseSlot` for the journal and outbox areas (slots 0-63, records up to 320 bytes),
+`loadCounter`/`saveCounter` (0 the boot counter, 1 free for the sketch) and `wipe()`. A save or erase returns true
+only once it is committed; a power cut must leave the old or the new record, never half of one.
 
 Rules for adapters:
 - `authorizationHeader` is the whole header value (`Bearer are_…`): send it as `Authorization: <value>` without
   adding a prefix. Many WebSocket libraries only offer Basic auth; check that yours can send a raw value or an extra
   header.
 - Report a refused handshake through the disconnect handler with its HTTP status (401 wrong or revoked key, 503 the
-  platform could not check it), so the core can report it. Use 0 when there is no status.
+  platform could not check it), so the core can report it. Use 0 when there is no status. If the adapter can read
+  the response headers, return a 503's `Retry-After` from `retryAfterMs()` (arduinoWebSockets cannot: the ESP32 and
+  Pico adapters return 0, and the core then uses its backoff).
 - Deliver whole text frames (reassemble fragments). Binary frames are not used.
 - Do not reconnect on your own: the core decides when to try again.
 
@@ -88,42 +99,54 @@ connects in the same call, so an adapter cannot change these sizes without patch
 (`EDGE_MAX_FRAME_BYTES`, see `EdgeClient.h`); the incoming limit is the WebSocket library's 15 KB, as on ESP32. The
 sketch owns Wi-Fi and must call `edge.loop()` from one core only.
 
-## 3. The protocol (version 1)
+## 3. The protocol (version 2)
 
 Implement it exactly; the server does not adapt to clients. When porting the library, keep the protocol core's
-behaviour identical: the same backoff, dedup window, timeouts, limits and message shapes. Port the core first, then
-the transport.
+behaviour identical: the same backoff, dedup window, journal and outbox rules, timeouts, limits and message shapes
+(the constants are in section 5). Port the core first, then the transport. Version 2 replaced version 1 in one step
+(the Edge reliability spec, section 13): the server answers a `v: 1` hello with `error unsupported_version` and a
+close. The paths `/v1/edge/connect`, `/v1/edge/mqtt` and the MQTT topics `edge/v1/…` keep their names: they version
+the API and the topic layout, not the frames.
 
 **Connect.** `GET wss://router.agentruntime.io/v1/edge/connect` with `Authorization: Bearer <key>`. Never put the key
 in the URL. A 401 means the key is wrong or revoked, a 503 that the platform could not check it; back off and retry
-on both.
+on both. A 503 with `Retry-After` (a router that is shutting down) means: wait that long, at most 60 s.
 
-**Messages.** Text frames, each a JSON object with `"v":1`, a `type` and, where needed, an `id`. Ignore frames with
+**Messages.** Text frames, each a JSON object with `"v":2`, a `type` and, where needed, an `id`. Ignore frames with
 another `v` and frame types you do not know.
 
 | Step | You send | You receive |
 |---|---|---|
-| After connecting | `{"v":1,"type":"hello","fw":"<firmware version>","capabilities":{…}}` | `{"v":1,"type":"welcome","endpoint_id":"ep_…","accepted":{…},"pending":{…}}` |
-| Every 30 s | `{"v":1,"type":"pong"}` (echo the ping's `id` if it has one) | `{"v":1,"type":"ping"}` |
-| A command arrives | `{"v":1,"type":"ack","id":"<command id>","status":"done","result":{…}}` or `…"status":"failed","error":"<code or message>"}` | `{"v":1,"type":"command","id":"…","resource":"relay1","command":"set_relay","args":{…},"ttl_ms":10000}` |
-| Something happened | `{"v":1,"type":"event","resource":"relay1","event":"button_pressed","key":"<unique>","payload":{…}}` | |
-| State changed | `{"v":1,"type":"state","resource":"relay1","state":{…}}` | |
-| A desired state is set (after every `welcome` and on every change) | apply it, then `{"v":1,"type":"state",…}` | `{"v":1,"type":"desired","resource":"relay1","state":{"relay":true}}` |
-| Outcomes the platform did not learn | the stored `ack` for each `id` you still remember | `welcome.recheck`: `["cmd_…", …]` |
-| A message was refused | | `{"v":1,"type":"error","code":"…","message":"…"}` |
-| The server closes you | | `{"v":1,"type":"close","reason":"revoked"}` (or `rotated`, `replaced`, `rekey`, `server_shutdown`) |
-| A new key arrives (only if your hello said `rekey`) | store it in your next slot, then `{"v":1,"type":"rekey_ack","id":"rk_…"}` | `{"v":1,"type":"rekey","id":"rk_…","key":"are_…"}` |
+| After connecting | `{"v":2,"type":"hello","fw":"…","device":{…},"capabilities":{…}}` | `{"v":2,"type":"welcome","endpoint_id":"ep_…","epoch":7,"generation":1,"accepted":{…},"pending":{…},"limits":{…}}` |
+| Every 30 s (WebSocket) | `{"v":2,"type":"pong"}` (echo the ping's `id`) | `{"v":2,"type":"ping"}` |
+| A command arrives | stages (journal-tracked only), then `{"v":2,"type":"ack","id":"…","status":"done","result":{…}}` or a refusal | `{"v":2,"type":"command","id":"cmd_…","seq":41,"epoch":7,"resource":"relay1","command":"set_relay","args":{…},"ttl_ms":10000,"journal":true,"order":"latest"}` |
+| A journal-tracked command runs | `{"v":2,"type":"stage","id":"…","stage":"received"}`, then `…"stage":"executing"}` | |
+| A command is refused before it ran | `{"v":2,"type":"error","code":"stale_session","message":"…","id":"cmd_…"}` | |
+| Something happened | `{"v":2,"type":"event","id":"1.12.40","resource":"relay1","event":"button_pressed","payload":{…},"age_ms":120,"replay":false}` (optional `key`) | `{"v":2,"type":"event_ack","ids":["1.12.40"],"refused":[{"id":"…","code":"…"}]}` |
+| Records were dropped | `{"v":2,"type":"events_dropped","id":"1.12.52","resource":"relay1","event":"button_pressed","ranges":[[41,47]],"count":7,"reason":"overflow","replay":false}` | `event_ack` |
+| State changed | `{"v":2,"type":"state","resource":"relay1","state":{…},"sseq":3,"age_ms":0}` | |
+| State changed (resource with state history) | `{"v":2,"type":"state","id":"1.12.53","history":true,"resource":"relay1","state":{…},"replay":false}` | `event_ack` |
+| A desired state is set (after every `welcome` and on every change) | apply it, then report the state | `{"v":2,"type":"desired","resource":"relay1","state":{"relay":true}}` |
+| Outcomes the platform does not know | one `{"v":2,"type":"outcome","id","seq","status",…}` per item | `welcome.recheck`, `recheck` `{"items":[…],"more":true}` |
+| The platform committed journal-tracked outcomes | mark those journal entries retired | `welcome.journal_ack`, `{"v":2,"type":"journal_ack","seqs":[41,42]}` |
+| Storage health | `{"v":2,"type":"health","storage":{…}}` (at most every 5 minutes, and soon when `degraded` changes) | |
+| A message was refused | | `{"v":2,"type":"error","code":"…","message":"…","id":"…","retry_after_ms":1000}` |
+| The server closes you | | `{"v":2,"type":"close","reason":"revoked"}` (or `rotated`, `replaced`, `rekey`, `server_shutdown` with `reconnect_after_ms`) |
+| A new key arrives (only if your hello said `rekey`) | store it in your next slot, then `{"v":2,"type":"rekey_ack","id":"rk_…"}` | `{"v":2,"type":"rekey","id":"rk_…","key":"are_…"}` |
 
-`welcome.accepted` and `welcome.pending` map each resource key to the command names that are usable or waiting for
-an admin's approval, for example `"accepted":{"relay1":["set_relay"]}`. A resource listed in `accepted` may send
-events and state. The platform may send another `welcome` later (after an approval); replace the sets when it does.
+**hello.device.** `{"hardware_id"?, "lib", "features": [...], "boot": 12, "generation": 1, "journal": {"id":
+"<8 hex>", "slots": 8}, "outbox": {"ram": 64, "persistent": 16}, "storage": {…}}`. `boot` is the boot counter kept in
+flash (+1 at every start; a board without persistence sends a random 31-bit number). `generation` is the one the last
+`welcome` gave and the board stored (0 when it has none). `journal` only with a persistent journal; `features` then
+holds `journal`, and `outbox` when persistent events can be kept. `storage` is the storage health block (below).
 
-`desired` names only the keys the platform wants set (a workflow, an agent or the Console set them; they passed the
-resource's `state_schema`). Apply them, then report the state; the platform shows the device in sync when the
-reported state equals the desired state on those keys. The same desired state arrives again after every reconnect,
-so applying it must be idempotent. `welcome.recheck` lists command ids whose answer the platform never received (the
-connection dropped after sending them): answer each one you still remember with the same `ack` you stored, without
-running it again; send nothing for the others (their outcome stays `unknown`).
+**welcome.** `accepted` and `pending` map each resource key to the command names that are usable or waiting for an
+admin's approval; `unavailable` (`{resource: {command: reason}}`) lists commands not usable now, for example
+`journal_required` on a board without a journal. `epoch` is the session: keep it and refuse every command whose
+`epoch` differs. `generation` is authoritative: store it (with the journal header) and use it in record ids from now
+on. `limits` carries `events_per_s` (10), `event_burst` (50), `replay_per_s` (20), `replay_burst` (50) and
+`event_window` (8). The platform may send another `welcome` later on the same connection (after an approval):
+replace the sets; when its `epoch` differs it is a new session.
 
 **Capability document** (in `hello`), as the platform validates it:
 
@@ -138,11 +161,19 @@ running it again; send nothing for the others (their outcome stays `unknown`).
         "set_relay": {
           "description": "Turn the relay on or off",
           "class": "undoable",
+          "delivery": "desired_state",
           "input_schema": { "type": "object", "properties": { "on": { "type": "boolean" } }, "required": ["on"] }
-        }
+        },
+        "dispense": { "class": "final", "delivery": "confirmed", "max_trigger_age_s": 120 }
       },
-      "events": { "button_pressed": { "payload_schema": { "type": "object" } } },
-      "state_schema": { "type": "object", "properties": { "relay": { "type": "boolean" } } }
+      "events": {
+        "button_pressed": { "payload_schema": { "type": "object" } },
+        "door_opened": { "durability": "persistent", "overflow": "drop_newest" },
+        "temp": { "max_age_s": 600 },
+        "alarm": { "durability": "persistent", "fallback": "ram" }
+      },
+      "state_schema": { "type": "object", "properties": { "relay": { "type": "boolean" } } },
+      "state_history": "ram"
     }
   ]
 }
@@ -151,20 +182,166 @@ running it again; send nothing for the others (their outcome stays `unknown`).
 Names match `^[a-z][a-z0-9_]{0,62}$`; at most 32 resources, and 32 commands and 32 events per resource; `class` is
 `read_only`, `undoable` or `final` (missing means `final`); each schema is a JSON Schema (draft 2020-12) object of at
 most 16 KB with only local `$ref`s; no other fields; the whole document at most 128 KB (and the `hello` frame at most
-64 KB).
+64 KB). Delivery and durability (reliability spec 3.2):
 
-**Rules your client must follow**
+| Field | Where | Values | Default |
+|---|---|---|---|
+| `delivery` | command | `online_only`, `queue_until_expiry`, `desired_state`, `confirmed` | by class: `read_only` online_only, `undoable` queue_until_expiry, `final` confirmed |
+| `max_queue_s` | command | 0-86400; 0 or absent with `online_only` | the preset's |
+| `tracking`, `retry` | command | stricter only: `tracking: "journal"`, `retry: "never"` | the preset's |
+| `max_trigger_age_s` | command | 1-86400 | none |
+| `durability` | event | `ram`, `persistent` | `ram` |
+| `fallback` | event | `none`, `ram` (persistent events only) | `none` |
+| `overflow` | event | `drop_oldest`, `drop_newest` | `drop_oldest` |
+| `max_age_s` | event | 1-604800 (uptime, this boot only) | none |
+| `state_history` | resource | `off`, `ram`, `persistent` | `off` |
+
+The platform decides each command's tracking and tells the device per frame: `journal: true` means the command is
+journal-tracked. A board without a persistent journal never gets such a frame for a command that needs one (the
+platform marks it unavailable unless an admin accepts a weaker guarantee).
+
+### Commands: the receive path
+
+For every `command` frame, in this order (steps 1, 2 and 4-6 are refusals: an `error` frame with the command's `id`,
+meaning **definitely not executed**):
+
+1. **Session.** The frame's `epoch` equals the current `welcome`'s, and the frame did not arrive before this
+   connection's first `welcome`; else `stale_session`. Admission is serialised with session changes: a close, a
+   reconnect or a new `welcome` waits for an admission in progress, and no command is admitted while one runs. A
+   handler already running is not cancelled: it finishes, commits its outcome, and its `ack` waits for the next
+   `welcome` and goes out on the new connection. Commands that arrived before a drop still run when their epoch is the
+   current one (no newer `welcome` came); their answers also wait for the next `welcome`.
+2. **Admission deadline.** Time since you received the frame ≥ `ttl_ms` (so `ttl_ms: 0` is always expired):
+   `expired`.
+3. **Dedupe.** Journal-tracked (`journal: true`): look the id up in the journal. A finished entry (`d`, `f`, `v`)
+   answers its stored `ack` with `replayed: true` (`result: null` and `result_truncated: true` when the result was too
+   large to keep); an executing entry answers `stage executing`; an interrupted entry answers
+   `outcome executing, interrupted: true`. Volatile: the RAM window (the last 32 answers per resource, refusals not
+   included) answers the stored `ack` with `replayed: true`. Never run a repeated id again.
+4. **Replay protection** (journal-tracked): `seq` ≤ the journal's high-water mark and the id is not in the journal:
+   `stale_command`.
+5. **Latest-wins** (`order: "latest"`): `seq` lower than the highest executed `seq` of the same resource and command
+   (in RAM, and from the journal): `superseded`.
+6. **Reservation** (journal-tracked): a reusable slot (`journal_full` when none), two write tokens from the flash
+   budget (`journal_busy`), a healthy store (`storage_failed`; also without a persistent journal).
+7. **Run.** Unknown resource or command, or `args` not an object: `ack` `failed` with `unknown_resource`,
+   `unknown_command` or `invalid_args`. Volatile: run the handler and `ack`. Journal-tracked: send `stage received`,
+   commit the journal entry as executing (the **intent**; a failed write refuses `storage_failed`), send
+   `stage executing`, run the handler, commit the **outcome**, then `ack` with `recorded: true`. If the outcome write
+   fails, `ack` the true status with `recorded: false`; the entry stays executing on flash, so after a reboot it reads
+   interrupted (uncertain), never failed.
+
+Ack error codes (`ack.error`): `unknown_resource`, `unknown_command`, `invalid_args`, `busy` (more than 16 commands
+waiting), `result_too_large`, `failed` (the handler returned false without a message), or the handler's own message.
+Refusal codes (`error.code`, not executed): `stale_session`, `expired`, `stale_command`, `superseded`, `journal_full`,
+`journal_busy`, `storage_failed`.
+
+### Recheck
+
+`welcome.recheck` and `recheck` frames carry items `{"id","seq","generation","boot","tracking"}` (at most 32 a frame).
+Answer **every** item with one `outcome` frame `{"v":2,"type":"outcome","id","seq","status",…}`:
+
+| You find | `status` and fields |
+|---|---|
+| the item's `generation` is not your current one | `forgotten` |
+| a journal entry done, failed or verdict | `done` / `failed` with `result` / `error` (`resolved: true` for a verdict; `recorded: false` if the outcome write failed) |
+| a journal entry interrupted | `executing`, `interrupted: true` |
+| a journal entry executing (this boot) | `executing` (the `ack` follows) |
+| an answer in the RAM window | its `status` and `result` / `error` |
+| not found, `tracking: journal`, `seq` > the journal's evicted max | `not_executed` |
+| not found, `tracking: volatile`, the item's `boot` is your current boot and `seq` > every command `seq` you saw this boot | `not_executed` |
+| anything else | `forgotten` |
+
+### The command journal
+
+A persistent store of journal-tracked commands, 4-64 slots (default 8 in NVS, 16 with a file store, 64 for
+`agentruntime connect`). Each entry is a JSON object of at most 256 bytes: `{"id","seq","gen","st","k","r","rt","e",
+"vs","em"}`, where `st` is `x` executing, `d` done, `f` failed or `v` verdict (`vs` `d` or `f`); an `x` found at boot
+reads as `i`, interrupted. `k` is `<resource>/<command>` (latest-wins and the resolver use it). `r` is the result when
+it serializes to at most 192 bytes (else none, with `rt: true`). `em` (evicted max): when an entry overwrites a slot it
+stores `max(em, seq)` of the entry it replaces (0 when that one was of another generation). The journal's **evicted
+max** is the largest `em`; its **high-water mark** is max(evicted max, the largest `seq` present). Entries of another
+generation count as evicted (their slots are free). A header holds the journal id (8 random hex characters, made
+when the store is empty) and the generation from the last `welcome`.
+
+- **Reuse order:** an empty slot or one of another generation; else a **retired** finished entry (or a retired
+  interrupted one), lowest `seq` first; else an unretired finished entry, lowest `seq` first (counted as
+  `evicted_unretired`). Never an executing entry, never an unretired interrupted one; if nothing is left,
+  `journal_full`.
+- **Retired** is a RAM flag, set by `journal_ack` and `welcome.journal_ack` (both list `seq`s). No flash write.
+- **Writes per command:** 2 (intent, outcome), reserved from the flash budget before admission.
+- **Resolver:** after a boot, once per interrupted entry, the sketch may say what happened (it reads the hardware):
+  done with a result, failed with a code, or "don't know". A verdict is journaled as `v` (one write) and answered with
+  `resolved: true`.
+
+### The event outbox
+
+Every event, history state and drop report is an **outbox record** with id `"<generation>.<boot>.<hseq>"`: the
+generation (0 before the first `welcome` of a store-less boot or of a new store), the boot counter, and `hseq`, a
+per-boot counter from 1 that every record takes (records later dropped keep their number, so a gap is real). Plain
+state frames use their own per-boot `sseq` (ordering only). Records stay in the outbox until `event_ack` names them
+(stored or refused: both final). An `error` frame naming a record with `rate_limited`, `slow_down`, `unavailable` or
+`not_ready` is transient: send it again after `retry_after_ms` (default 1 s). A record with no answer for 30 s while
+connected goes again with the same id.
+
+- **Where:** `ram` events in a RAM ring (records and bytes: default 64 / 16 KB, RP2040 32 / 8 KB; a record of up to
+  1 KB while offline, larger only while connected); `persistent` events in flash slots (default 16 in NVS, 64 with a
+  file store; at most 256 bytes a record), committed before `emit()` returns `persisted`.
+- **`emit()` outcomes:** `persisted`, `buffered_volatile` (in RAM; for a persistent event only with `fallback: ram`,
+  counted in `fallbacks_total`), `rejected_capacity` (full and `drop_newest`), `rejected_budget` (flash budget spent),
+  `rejected_size`, `storage_failed` (the write failed, or no persistent store), `rejected_rate` (connected, the live
+  bucket empty and the RAM outbox full), `not_accepted` (undeclared event, or a resource the last `welcome` did not
+  accept).
+- **Overflow:** `drop_oldest` drops the oldest unsent record of the same event and storage from **this boot** (records
+  of earlier boots are never dropped: no report could name them; if there is none the emit is `rejected_capacity`);
+  `drop_newest` refuses (`rejected_capacity`).
+- **max_age_s:** an unsent record of this boot older than that is dropped (reason `expired`).
+- **Drop reports:** dropped records go into a pending `events_dropped` record per (resource, event, reason,
+  generation): `ranges` of the dropped `hseq`s (of its own boot), `count`, `reason` (`overflow`, `expired`, `sleep`).
+  It stops growing once sent (or at 32 ranges) and is acked like any record. A report that covers persistent events is
+  persisted too (when it starts, then at most once a minute while it grows). History states that are dropped are
+  counted, not reported.
+- **Flash write budget:** a token bucket of 60 writes an hour, burst 20 (NVS), or 1200 an hour, burst 60 (file store),
+  shared by journal reservations (2 per command) and persistent records (2: the write and the delete after the ack;
+  1 for a drop report rewrite or a verdict).
+- **Sending:** after `welcome`, unacked records oldest first by (generation, boot, hseq), records made before this
+  connection's `welcome` with `replay: true` at `replay_per_s` (burst `replay_burst`), new ones at `events_per_s`
+  (history states: 1 a second per resource), at most `event_window` unacked in flight. `age_ms` (milliseconds since
+  `emit`) only for records of this boot; a board with a set clock may send `ts` (Unix ms) instead.
+- **Sleep:** `idle()` is true only when nothing is unsent or unacked (or 5 s after `sleep()` was asked for). RAM
+  records still unacked when the sleep frame goes are dropped with a `sleep` drop report (sent only if the board
+  stays powered); persistent ones survive.
+
+### Generation, boot and storage health
+
+The board stores the generation each `welcome` gives (one header write when it changes). A new or erased store
+starts a new journal id with generation 0, so the platform sees a storage reset and assigns a new generation; old
+recheck items then answer `forgotten`. The boot counter rises by one at every start and is not renumbered when the
+generation changes (this session's state is ordered by the boot in `hello`).
+
+`hello.device.storage` and `health` frames carry:
+
+```json
+{"persistent": true, "journal": {"slots": 8, "free": 5, "blocked": 1, "evicted_unretired": 0},
+ "outbox": {"ram": [12, 64], "persistent": [3, 16]}, "budget": {"left": 17, "per_hour": 60},
+ "oldest_undelivered_s": 3600, "dropped_total": 12, "fallbacks_total": 0, "write_failures": 0,
+ "degraded": ["budget_low"]}
+```
+
+`blocked` counts executing, unretired interrupted and unrecorded entries. `degraded`: `budget_low` (under 10% of
+the burst left), `budget_exhausted` (fewer than 2 writes), `journal_full`, `storage_failed` (a write failed in the
+last 60 s, or the store did not open), `outbox_full`. A failed write makes the store unhealthy for 60 s.
+
+### Rules your client must follow
 
 - Only send events and state for resources the last `welcome` accepted, and only events your document declares.
-- Answer a repeated command `id` with the answer you gave the first time; do not run it again. The library remembers
-  the last 32 ids per resource, including refusals.
-- A command whose `ttl_ms` has passed by the time you would run it (elapsed since you received it ≥ `ttl_ms`, so
-  `ttl_ms: 0` is always expired) is answered `failed` with error `expired` and not run.
-- Give every event a unique `key` (the library uses a random boot id plus a counter); the platform drops duplicates
-  by key.
+- Follow the receive path above for every command; never run a repeated id again.
+- Answer every recheck item with an `outcome`; never stay silent.
 - Reconnect after any disconnect with exponential backoff and jitter. After n consecutive failed connections
   (n = 0 after a `welcome`), wait a random time in [cap/2, cap] with cap = min(60 s, 2^(n+1) s): 1–2 s, 2–4 s, 4–8 s,
   8–16 s, 16–32 s, then 30–60 s. Never in a tight loop.
+- After `close` `server_shutdown` with `reconnect_after_ms`, wait exactly that long, without counting a backoff step
+  and without adding jitter (the hint is already spread). After a 503 with `Retry-After`, wait min(Retry-After, 60 s).
 - After `close` with `rotated` or `replaced`, wait at least 30 s (the key is dead, or another connection holds it).
   After `close` with `rekey` (you just acked a new key), reconnect at once with the new key.
   After `close` with `revoked`, stop reconnecting until the key is changed.
@@ -173,18 +350,16 @@ most 16 KB with only local `$ref`s; no other fields; the whole document at most 
   keepalive (30 to 300 s) keeps the connection, so a transport that owns keepalive (`ownsKeepalive()`) skips the 90 s
   rule.
 - Sleepy devices: the first `welcome` of a connection may carry `queued`, the number of queued commands the server
-  sends now. Handle them, then send `{"v":1,"type":"sleep","for_s":N}` (1 to 604800) and close the connection. The
-  server takes no new commands after a sleep frame (callers queue them) and drops a client still connected 10 s later.
-- Stay under the limits: 64 KB per frame (a build may cap lower, never higher), 10 events per second (burst 50), 1 state update per second per resource
-  (the library sends the latest), JSON nested at most 32 deep.
-- Apply a `desired` state, then report your state; ignore one for a resource you do not have. Answer
-  `welcome.recheck` ids from the same memory as repeated command ids (the last 32 per resource).
-- Make physical commands idempotent where you can (set on or off, not toggle), because a dropped connection can
-  leave a command's outcome unknown.
+  sends now. Handle them, wait until every answer and record is out and acked (at most 5 s), then send
+  `{"v":2,"type":"sleep","for_s":N}` (1 to 604800) and close the connection.
+- Stay under the limits: 64 KB per frame (a build may cap lower, never higher), the record buckets and window above,
+  1 plain state update per second per resource (the library sends the latest), JSON nested at most 32 deep.
+- Apply a `desired` state, then report your state; ignore one for a resource you do not have.
+- Make physical commands idempotent where you can (set on or off, not toggle), and give one-shot actions the
+  `confirmed` preset so the journal tracks them.
 
-Error codes the library puts in `ack.error`: `expired`, `unknown_resource`, `unknown_command`, `invalid_args` (args
-not an object), `busy` (more than 16 commands waiting), `result_too_large`, `failed` (handler returned false without
-a message), or the handler's own message.
+**MQTT.** The same frames as JSON payloads on `edge/v1/{endpoint_id}/up` (device to cloud) and `/down`, QoS 1, clean
+sessions. A PUBACK means only that the broker took the frame: `event_ack` and the journal are the guarantees.
 
 ### Provisioning (optional)
 
@@ -211,8 +386,7 @@ with backoff.
 
 ### Device block and key rotation (optional)
 
-`hello` may carry `"device": {"hardware_id": "…", "lib": "my-port/0.1", "features": ["rekey"]}` (an object of at most
-8 KB; feature names `[a-z][a-z0-9_]*`). Announce `rekey` only if you can store a new key so that it survives a power
+`hello.device` (an object of at most 8 KB; feature names `[a-z][a-z0-9_]*`) may hold `"features": ["rekey"]`. Announce `rekey` only if you can store a new key so that it survives a power
 cut, in a second slot. Then:
 
 - On `rekey`: write the key to your **next** slot and commit, then send `rekey_ack` with the frame's `id`. If you
@@ -289,31 +463,35 @@ an `EdgeOtaPlatform` (slots, boot partition, persistent store, HTTPS download, r
 A client is compatible when it passes all of these against the conformance server:
 
 1. Connects with the key in the header and is refused with a bad key, without a fast retry loop.
-2. Sends `hello` with a capability document that passes the platform's validation.
+2. Sends `hello` with a capability document that passes the platform's validation, and `device.boot` and
+   `device.generation`.
 3. Answers `ping` within 10 seconds, every time, for an hour.
-4. Runs a command and answers `ack` within its `ttl_ms`; answers a repeated `id` without running it again; refuses an
-   expired command.
-5. Sends an event with a unique key; a resent event with the same key starts no second workflow.
-6. Sends state that passes its `state_schema`.
+4. Runs a command and answers `ack` within its `ttl_ms`; answers a repeated `id` with the stored answer and
+   `replayed: true`, without running it again; refuses an expired command (`error` `expired`) and a command of another
+   session epoch (`error` `stale_session`).
+5. Sends events with unique record ids `"<generation>.<boot>.<hseq>"` and keeps them until `event_ack`.
+6. Sends state that passes its `state_schema`, with `sseq`.
 7. Reconnects with backoff and jitter after the server drops it, and stops after `close` `revoked`.
 8. Stays within every limit under a burst test.
 9. Applies a `desired` state and reports a state carrying it within 10 seconds (skipped when no resource declares a
    state schema with properties).
-10. After a reconnect, answers a `welcome.recheck` id it remembers with its first `ack`, and leaves an id it never saw
-    unanswered.
+10. After a reconnect, answers every `welcome.recheck` item with an `outcome`: the command it remembers with its first
+    answer, an id it never saw (a `seq` above every one it saw this boot) `not_executed`, an item of another
+    generation `forgotten`.
 
 **Running it.** `cd conformance && go run .` (add `-quick` for a short desk run, `-addr 0.0.0.0:8787` to reach it
 from a board). It prints the URL and test key, then:
 
 - refuses the first two connection attempts with 401 and measures the retry gaps (check 1);
-- validates `hello` with the platform's rules and answers `welcome` accepting every resource (check 2);
+- validates `hello` with the platform's rules and answers `welcome` with an epoch, generation 1 and the limits,
+  accepting every resource (check 2);
 - pings every 30 s for the soak, an hour by default (check 3);
 - sends the first declared command with arguments built from its schema (`-command`, `-args` to choose), repeats its
-  id, then sends one with `ttl_ms: 0` (check 4);
-- waits for an event, a state report and a burst of at least 50 events in one second, checking keys, schemas and
-  limits on every frame (checks 5, 6, 8);
-- drops the connection, refuses two attempts with 503, measures the gaps and looks for jitter, accepts, then sends
-  `close` `revoked` and watches that the client stays away (check 7).
+  id, then sends one with `ttl_ms: 0` and one with another epoch (check 4);
+- waits for an event, a state report and a burst of at least 50 events in one second, acking every record and
+  checking ids, schemas, rates (live 10/s burst 50, replay 20/s burst 50) on every frame (checks 5, 6, 8);
+- drops the connection, refuses two attempts with 503, measures the gaps and looks for jitter, accepts with a recheck
+  list, then sends `close` `revoked` and watches that the client stays away (checks 7, 10).
 
 **MQTT.** `go run . -quick -mqtt` serves the checklist over MQTT over WebSocket at `/v1/edge/mqtt` (client id = the
 endpoint id, password = the key, topics `edge/v1/<endpoint id>/up` and `/down`, QoS 1, clean sessions). Check 3 becomes
@@ -326,11 +504,103 @@ refusing an image with a bad signature, a signed update's status sequence with a
 must resume with `Range`), and after the restart `hello` with `ota {id, result: booted}` plus `confirmed`. The client
 must trust the published test key "a" of `test/vectors/ota_vectors.json`.
 
-What it cannot see: whether a repeated command really did not run again on the device (it checks that the answer is
-the same), and whether the platform would start a second workflow for a duplicate key (it reports duplicates it
-dropped).
+### Reliability checks (`-reliability`, RC1-RC10)
 
-## 5. Where builders get help
+`go run . -reliability -quick` (add `-mqtt` for MQTT) runs the reliability checks of the Edge reliability spec
+(section 12.3) instead of the checklist. The server plays the platform: it gives every session an epoch, keeps the
+authoritative generation (and raises it when it sees a storage reset), numbers commands with a per-endpoint `seq`,
+lists unresolved commands in `welcome.recheck`, retires journal entries with `journal_ack`, and acks records at once,
+holds them, or delays them 300 ms (to see the window). Every port runs these checks; edge-micropython ports them
+against this server, so this server is the reference.
+
+The client under test is a **test device** with a persistent store that survives a restart, restarted by a runner
+whenever it exits (`scripts/run-conformance.sh` with `RELIABILITY=1` does this for the host build:
+`test/host/host_client.cpp --reliability --store DIR`). It declares resource `rel`:
+
+| Command | Class, delivery | Does |
+|---|---|---|
+| `pulse` | final, confirmed (sent journal-tracked) | counts one execution in its test state, which survives a restart (records "began" and "did" per id for the resolver) |
+| `count` | read_only | answers `{pulse, slow, level}` execution counts |
+| `slow {ms}` | undoable | sleeps `ms`, then counts |
+| `level {level}` | undoable, desired_state | counts (latest-wins tests use `order: "latest"`) |
+| `emit_test {event, n, bytes, pump}` | undoable | emits `n` events (a payload padded to `bytes`), counting `emit()` outcomes by name; `pump` calls `loop()` between them |
+| `status` | read_only | answers the storage block, `boot`, `generation`, `outbox_ram`, `outbox_persistent`, `budget_left`, `journal_id` |
+| `store_fault {fail}` | undoable | makes every store write fail, or not |
+| `gen {tick_ms, door_ms}` | undoable | emits `tick` and `door` at those intervals (0: off), online or not |
+| `restart` | undoable | exits after the ack (the runner starts it again: the next boot) |
+| `factory_reset` | final | wipes the store after the ack and exits |
+| `resolver {mode}` | undoable | `counter`: from the next boot, resolve interrupted entries from the test state (did: done; began: failed `partial`; else failed `not_started`); `off` |
+
+Events: `tick` (ram), `note` (ram, drop_newest), `door` (persistent), `alarm` (persistent, fallback ram, drop_newest).
+Capacities: journal 4 slots, RAM outbox 32 records, persistent outbox 16 slots, a file store (flash write budget
+1200 an hour, burst 60). Faults: a command's `args` may carry `"fault": "<point>:<crash|drop>"`; at that boundary of a
+journal-tracked command (3 frame received, 4 intent committed, 5 the action starts, 6 the action completed,
+7 outcome committed) the client ends its process (`crash`, exit 137) or drops the connection (`drop`). The host
+build also takes `EDGE_TEST_FAULT=<point>:<kind>` for the first journal-tracked command of the process.
+
+| # | Check | Pass when |
+|---|---|---|
+| RC1 | Failure boundaries 3-7, crash and drop | after the restart or reconnect, the recheck outcome and the execution count are: 3 crash `not_executed`, 0; 3 drop `done`, 1; 4 crash `interrupted`, 0; 5 crash `interrupted`, 0; 6 crash `interrupted`, 1; 7 crash `done`, 1; 4-7 drop `done`, 1; never 2. With the resolver: 4 crash `failed` `resolved`, 6 crash `done` `resolved` |
+| RC2 | Outage (`-outage`, default 60 min, `-quick` 2 min) | `tick` every 250 ms and `door` every 4 s while connects are refused: replayed records arrive oldest first, within the replay rate and the window of 8; every `hseq` of the boot from 1 to the highest arrives exactly once, as a record, a drop report or inside a drop report's ranges; `tick` overflow is reported; the outbox is empty after the acks |
+| RC3 | Restart with undelivered records | unacked `door` records come back after a restart with the same ids and `replay: true`, the boot is greater, unacked `tick` records are gone with no drop report, nothing acked is sent again |
+| RC4 | Duplicate commands | a repeated id on the same connection, after a reconnect and after a restart (journal) answers `replayed: true`; each command ran once |
+| RC5 | Duplicate events | unacked for 30 s: sent again with the same ids; repeated and unknown `event_ack`s change nothing |
+| RC6 | Epoch | after a second `welcome` with a higher epoch on the same socket, commands with the old epoch are refused `stale_session` and do not run; a handler running when the connection dropped acks on the next connection |
+| RC7 | Deadlines | `ttl_ms: 0` is refused `expired` (journal-tracked and volatile); nothing runs |
+| RC8 | Overflow and outcomes | `note` 40 into 32: 32 `buffered_volatile`, 8 `rejected_capacity`; `tick` 40: 40 `buffered_volatile` and an acked drop report of 8; `door` over 256 bytes `rejected_size`, `alarm` the same size `buffered_volatile`; an undeclared event `not_accepted`; spending the budget: `persisted` then `rejected_budget`, degraded `budget_exhausted`, `alarm` `buffered_volatile` with `fallbacks_total` counted; `tick` 300 pumped faster than 10/s: `rejected_rate`; a failing store: `door` `storage_failed`, `alarm` `buffered_volatile`, `pulse` refused `storage_failed` and not run, degraded `storage_failed` |
+| RC9 | Drain close | after `close` `server_shutdown` with `reconnect_after_ms: 3000` the client comes back after 3-5 s; a refused attempt then is retried after 1-2 s (no backoff step was counted); unacked records are replayed; a 503 with `Retry-After: 4` makes it wait 4-6 s (WebSocket only) |
+| RC10 | Journal | every slot an unretired interrupted entry: `journal_full` and `blocked` = slots; `journal_ack` retires them and the next command runs; more unretired commands than slots: `evicted_unretired` ≥ 1; a duplicate of an evicted command `stale_command`; an older `seq` with `order: "latest"` `superseded`; after a factory reset: a new journal id, generation 0 in `hello`, the platform's next generation, old items `forgotten`, new records in the new generation with boot 1 |
+| H | hello | every `hello` carries `boot`, `generation`, `journal {id, slots}`, `outbox`, the storage block and the `journal` and `outbox` features; the boot rises across restarts and stays across reconnects; the stored generation is the welcome's |
+
+What it cannot see: whether a repeated command really did not run again on a device whose test client does not
+count executions (the reliability client does), and whether the platform would start a second workflow for a
+duplicate record (it reports resends it acked again).
+
+## 5. Behaviour constants
+
+Both libraries (edge-arduino and edge-micropython) and `agentruntime connect` keep these values (Phase 4 D24). A
+port must keep them too; capacities may only be changed through the documented settings, and a frame cap may only be
+lowered. "C++" names the constant in `src/edge/EdgeClient.h` (`EdgeProtocol::`).
+
+| What | Value | C++ |
+|---|---|---|
+| Frame version | 2 | `kProtocolVersion` |
+| Frame size | 64 KB (RP2040 builds and MicroPython 16 KB by default; may only be lowered) | `kMaxFrameBytes` |
+| Capability document / each schema | 128 KB / 16 KB | `kMaxDocumentBytes`, `kMaxSchemaBytes` |
+| Resources / commands and events per resource | 32 / 32 | `kMaxResources`, `kMaxCommands`, `kMaxEvents` |
+| JSON nesting | 32 | `kJsonNestingLimit` |
+| Reconnect backoff after n failures | random in [cap/2, cap], cap = min(60 s, 2^(n+1) s), at least 1 s | `backoffDelayMs` |
+| Close `rotated` / `replaced` | at least 30 s (backoff step 5) | |
+| Close `server_shutdown` with `reconnect_after_ms` | exactly that long, no backoff step, no jitter (capped at 5 min) | |
+| 503 with `Retry-After` | min(Retry-After, 60 s) | `kRetryAfterMaxMs` |
+| No frame from the server (WebSocket) / handshake / welcome | 90 s / 30 s / 30 s | `kIdleTimeoutMs`, `kConnectTimeoutMs` |
+| Commands waiting to run | 16 (more: `busy`, or `journal_busy` when journal-tracked) | `kMaxQueuedCommands` |
+| Volatile answers remembered | 32 per resource | `kDedupWindow` |
+| Acks and outcomes waiting for the next welcome | 16 (oldest dropped; the platform rechecks) | `kMaxPendingAnswers` |
+| `ttl_ms` rule | expired when the time since receipt ≥ `ttl_ms` | |
+| Live records | 10/s, burst 50 (`welcome.limits`) | `kEventRatePerSecond`, `kEventBurst` |
+| Replayed records | 20/s, burst 50 | `kReplayRatePerSecond`, `kReplayBurst` |
+| Unacked records in flight | 8 | `kEventWindow` |
+| Unanswered record sent again after | 30 s | `kRecordResendMs` |
+| Transient record refusal without `retry_after_ms` | 1 s | |
+| Plain state | at most 1/s per resource, latest wins, again after every welcome | `kStateIntervalMs` |
+| Journal slots | 4-64; default 8 (NVS), 16 (file store), 64 (`agentruntime connect`) | `kJournalMinSlots`, `kJournalMaxSlots`, `kJournalSlotsNvs`, `kJournalSlotsFile` |
+| Journal entry / kept result | 256 bytes / 192 bytes | `kJournalEntryBytes`, `kJournalResultBytes` |
+| RAM outbox | ESP32 64 records / 16 KB; RP2040 and MicroPython 32 / 8 KB | `setOutboxCapacity()` |
+| Largest RAM record offline / persistent record | 1 KB / 256 bytes | `kMaxRamRecordBytes`, `kMaxPersistentRecordBytes` |
+| Persistent outbox slots | 16 (NVS), 64 (file store) | `kOutboxSlotsNvs`, `kOutboxSlotsFile` |
+| Drop report | at most 32 ranges; persisted at most once a minute while it grows | `kMaxDropRanges`, `kDropPersistIntervalMs` |
+| Flash write budget | 60/h burst 20 (NVS); 1200/h burst 60 (file store) | `kBudgetPerHourNvs`, `kBudgetBurstNvs`, `kBudgetPerHourFile`, `kBudgetBurstFile` |
+| Writes: journal-tracked command / persistent record / drop report / verdict | 2 / 2 / 2, then 1 per rewrite / 1 | |
+| Store unhealthy after a failed write | 60 s | `kStorageRetryMs` |
+| Health frame | at most every 5 minutes; soon (10 s) when `degraded` changes | `kHealthIntervalMs` |
+| `budget_low` | under 10% of the burst left | |
+| `sleep()` waits for unsent records and answers | 5 s | `kSleepFlushMs` |
+| Longest sleep | 7 days | `kMaxSleepSeconds` |
+| Boot without persistence | a random 31-bit number | |
+| Journal id | 8 random lower-case hex characters, made when the store is empty | |
+
+## 6. Where builders get help
 
 - This repository: examples, adapters, this guide, issues.
 - New adapters and ports are welcome as pull requests, with the board added to the README and the conformance

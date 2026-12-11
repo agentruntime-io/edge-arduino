@@ -135,22 +135,30 @@ EdgeResource::EdgeResource(EdgeClient* client, const char* key, const char* name
     : _client(client), _key(key ? key : ""), _name(name ? name : "") {}
 
 EdgeResource& EdgeResource::command(const char* name, const char* inputSchema, const char* actionClass,
-                                    EdgeCommandHandler handler, const char* description) {
+                                    EdgeCommandHandler handler, const char* description,
+                                    const EdgeCommandOptions& options) {
   Command c;
   c.name = name ? name : "";
   c.schema = inputSchema ? inputSchema : "";
   c.cls = actionClass ? actionClass : "final";
   c.description = description ? description : "";
   c.handler = handler;
+  c.options = options;
+  c.delivery = options.delivery ? options.delivery : "";
+  c.tracking = options.tracking ? options.tracking : "";
+  c.retry = options.retry ? options.retry : "";
+  c.options.delivery = c.options.tracking = c.options.retry = nullptr;  // the copies above are used
   _commands.push_back(c);
   return *this;
 }
 
-EdgeResource& EdgeResource::event(const char* name, const char* payloadSchema, const char* description) {
+EdgeResource& EdgeResource::event(const char* name, const char* payloadSchema, const char* description,
+                                  const EdgeEventOptions& options) {
   Event e;
   e.name = name ? name : "";
   e.schema = payloadSchema ? payloadSchema : "{\"type\":\"object\"}";
   e.description = description ? description : "";
+  e.options = options;
   _events.push_back(e);
   return *this;
 }
@@ -160,58 +168,57 @@ EdgeResource& EdgeResource::state(const char* stateSchema) {
   return *this;
 }
 
+EdgeResource& EdgeResource::stateHistory(EdgeStateHistory history) {
+  _history = history;
+  return *this;
+}
+
 const EdgeResource::Command* EdgeResource::findCommand(const char* name) const {
   for (const Command& c : _commands)
     if (c.name == name) return &c;
   return nullptr;
 }
 
-bool EdgeResource::hasEvent(const char* name) const {
+const EdgeResource::Event* EdgeResource::findEvent(const char* name) const {
   for (const Event& e : _events)
-    if (e.name == name) return true;
-  return false;
-}
-
-const std::string* EdgeResource::findAnswer(const char* id) const {
-  for (const Answer& a : _answers)
-    if (!a.id.empty() && a.id == id) return &a.frame;
+    if (e.name == name) return &e;
   return nullptr;
 }
 
-void EdgeResource::storeAnswer(const char* id, const std::string& frame) {
+const EdgeResource::Answer* EdgeResource::findAnswer(const char* id) const {
+  for (const Answer& a : _answers)
+    if (!a.id.empty() && a.id == id) return &a;
+  return nullptr;
+}
+
+void EdgeResource::storeAnswer(const char* id, long long seq, const std::string& frame) {
   _answers[_answerNext].id = id;
+  _answers[_answerNext].seq = seq;
   _answers[_answerNext].frame = frame;
   _answerNext = (_answerNext + 1) % kDedupWindow;
 }
 
-bool EdgeResource::emit(const char* event, JsonVariantConst payload, const char* key) {
+EdgeEmit EdgeResource::emit(const char* event, JsonVariantConst payload, const char* key) {
   EdgeClient& c = *_client;
-  if (!c.ready()) return c.setError("not_connected"), false;
-  if (!c.accepted(_key.c_str())) return c.setError("not_accepted"), false;
-  if (!event || !hasEvent(event)) return c.setError("unknown_event"), false;
-
-  std::string k = (key && key[0]) ? std::string(key) : c.makeEventKey();
-  JsonDocument doc;
-  doc["v"] = kProtocolVersion;
-  doc["type"] = "event";
-  doc["resource"] = _key;
-  doc["event"] = event;
-  doc["key"] = k;
-  if (payload.isNull())
-    doc["payload"].to<JsonObject>();
-  else
-    doc["payload"].set(payload);
-  if (measureJson(doc) > kMaxFrameBytes) return c.setError("too_large"), false;
-  if (!c.takeEventToken()) return c.setError("rate_limited"), false;
-  if (!c.send(doc)) return c.setError("send_failed"), false;
-  return true;
+  const Event* e = event ? findEvent(event) : nullptr;
+  if (!e) return c.setError("unknown_event"), EdgeEmit(EdgeEmit::NotAccepted);
+  // Before the first welcome of this boot nothing is known about acceptance: the record is kept, and the platform
+  // refuses it later (event_ack refused) if the resource is not accepted.
+  if (c._welcomes > 0 && !c.accepted(_key.c_str())) return c.setError("not_accepted"), EdgeEmit(EdgeEmit::NotAccepted);
+  std::string body;
+  if (payload.isNull()) {
+    body = "{}";
+  } else {
+    serializeJson(payload, body);
+  }
+  return c.addRecord(*this, EdgeClient::RecEvent, event, e->options, body, key);
 }
 
-bool EdgeResource::emitJson(const char* event, const char* payloadJson, const char* key) {
+EdgeEmit EdgeResource::emitJson(const char* event, const char* payloadJson, const char* key) {
   JsonDocument p;
   if (payloadJson && payloadJson[0]) {
     if (deserializeJson(p, payloadJson, DeserializationOption::NestingLimit(kJsonNestingLimit)))
-      return _client->setError("invalid_json"), false;
+      return _client->setError("invalid_json"), EdgeEmit(EdgeEmit::NotAccepted);
   }
   return emit(event, p.as<JsonVariantConst>(), key);
 }
@@ -225,8 +232,21 @@ bool EdgeResource::report(JsonVariantConst state) {
   if (!state.is<JsonObjectConst>()) return _client->setError("state_not_object"), false;
   std::string s;
   serializeJson(state, s);
-  if (s.size() + _key.size() + 64 > kMaxFrameBytes) return _client->setError("too_large"), false;
+  if (s.size() + _key.size() + 96 > kMaxFrameBytes) return _client->setError("too_large"), false;
+  if (_history != EdgeStateHistory::Off) {
+    // History: every changed state is a record of its own (section 6.2).
+    if (s == _state) return true;
+    EdgeEventOptions o;
+    o.durability = _history == EdgeStateHistory::Persistent ? EdgeDurability::Persistent : EdgeDurability::Ram;
+    o.fallbackRam = true;
+    EdgeEmit r = _client->addRecord(*this, EdgeClient::RecState, "", o, s, nullptr);
+    if (!r.ok()) return _client->setError(r.name()), false;
+    _state = s;
+    _stateAt = _client->_t.millis();
+    return true;
+  }
   _state = s;
+  _stateAt = _client->_t.millis();
   _statePending = true;
   _client->flushStates(false);
   return true;
@@ -237,6 +257,20 @@ bool EdgeResource::reportJson(const char* stateJson) {
   if (!stateJson || deserializeJson(d, stateJson, DeserializationOption::NestingLimit(kJsonNestingLimit)))
     return _client->setError("invalid_json"), false;
   return report(d.as<JsonVariantConst>());
+}
+
+const char* EdgeEmit::name() const {
+  switch (outcome) {
+    case Persisted: return "persisted";
+    case BufferedVolatile: return "buffered_volatile";
+    case RejectedCapacity: return "rejected_capacity";
+    case RejectedBudget: return "rejected_budget";
+    case RejectedSize: return "rejected_size";
+    case StorageFailed: return "storage_failed";
+    case RejectedRate: return "rejected_rate";
+    case NotAccepted: return "not_accepted";
+  }
+  return "?";
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -366,14 +400,23 @@ bool EdgeClient::begin(const char* key, const char* host, uint16_t port, const c
   if (_fw.empty()) _fw = "edge-arduino/" EDGE_ARDUINO_VERSION;
   _t.onText(&EdgeClient::textThunk, this);
   _t.onDisconnect(&EdgeClient::disconnectThunk, this);
-  char boot[9];
-  snprintf(boot, sizeof boot, "%08lx", (unsigned long)_t.random32());
-  _bootId = boot;
-  _tokens = kEventBurst * 1000;
-  _tokensAt = _t.millis();
+  uint32_t now = _t.millis();
+  _tokens = _eventBurst * 1000;
+  _tokensAt = now;
+  _replayTokens = _replayBurst * 1000;
+  _replayTokensAt = now;
   _failures = 0;
+  _epoch = 0;
+  _welcomes = 0;
+  _sseq = 0;
+  _hseq = 0;
+  _maxSeqSeen = 0;
+  _latest.clear();
+  _queue.clear();
+  _answers.clear();
+  openStore();  // boot counter, generation, journal and persistent outbox
   _phase = Phase::Waiting;  // first attempt at once
-  _phaseAt = _t.millis();
+  _phaseAt = now;
   _waitMs = 0;
   return !_key.empty();
 }
@@ -524,6 +567,7 @@ void EdgeClient::provisionAttempt() {
 void EdgeClient::end() {
   _t.close();
   _queue.clear();
+  _answers.clear();
   _phase = Phase::Idle;
 }
 
@@ -562,6 +606,10 @@ EdgeResource* EdgeClient::find(const char* key) {
   return nullptr;
 }
 
+static const char* historyName(EdgeStateHistory h) {
+  return h == EdgeStateHistory::Ram ? "ram" : h == EdgeStateHistory::Persistent ? "persistent" : "off";
+}
+
 std::string EdgeClient::capabilityDocument() const {
   JsonDocument doc;
   JsonArray rs = doc["resources"].to<JsonArray>();
@@ -576,6 +624,11 @@ std::string EdgeClient::capabilityDocument() const {
         JsonObject co = cs[c.name].to<JsonObject>();
         if (!c.description.empty()) co["description"] = c.description;
         co["class"] = c.cls;
+        if (!c.delivery.empty()) co["delivery"] = c.delivery;
+        if (c.options.maxQueueS >= 0) co["max_queue_s"] = c.options.maxQueueS;
+        if (!c.tracking.empty()) co["tracking"] = c.tracking;
+        if (!c.retry.empty()) co["retry"] = c.retry;
+        if (c.options.maxTriggerAgeS) co["max_trigger_age_s"] = c.options.maxTriggerAgeS;
         JsonDocument s;
         if (!c.schema.empty() && !deserializeJson(s, c.schema, DeserializationOption::NestingLimit(kJsonNestingLimit)))
           co["input_schema"].set(s.as<JsonVariantConst>());
@@ -589,6 +642,11 @@ std::string EdgeClient::capabilityDocument() const {
         JsonDocument s;
         if (!deserializeJson(s, e.schema, DeserializationOption::NestingLimit(kJsonNestingLimit)))
           eo["payload_schema"].set(s.as<JsonVariantConst>());
+        // Only what differs from the defaults (ram, no fallback, drop_oldest, no age limit).
+        if (e.options.durability == EdgeDurability::Persistent) eo["durability"] = "persistent";
+        if (e.options.fallbackRam) eo["fallback"] = "ram";
+        if (e.options.overflow == EdgeOverflow::DropNewest) eo["overflow"] = "drop_newest";
+        if (e.options.maxAgeS) eo["max_age_s"] = e.options.maxAgeS;
       }
     }
     if (!r->_stateSchema.empty()) {
@@ -596,10 +654,28 @@ std::string EdgeClient::capabilityDocument() const {
       if (!deserializeJson(s, r->_stateSchema, DeserializationOption::NestingLimit(kJsonNestingLimit)))
         o["state_schema"].set(s.as<JsonVariantConst>());
     }
+    if (r->_history != EdgeStateHistory::Off) o["state_history"] = historyName(r->_history);
   }
   std::string out;
   serializeJson(doc, out);
   return out;
+}
+
+// The preset a command gets from its class when it declares none (section 3.3), and its tracking and retry.
+static const char* presetOf(const std::string& delivery, const std::string& cls) {
+  if (!delivery.empty()) return delivery.c_str();
+  if (cls == "read_only") return "online_only";
+  if (cls == "undoable") return "queue_until_expiry";
+  return "confirmed";
+}
+static bool validPreset(const std::string& d) {
+  return d == "online_only" || d == "queue_until_expiry" || d == "desired_state" || d == "confirmed";
+}
+static const char* presetTracking(const std::string& p) { return p == "confirmed" ? "journal" : "volatile"; }
+static const char* presetRetry(const std::string& p) {
+  if (p == "online_only") return "never";
+  if (p == "desired_state") return "idempotent";
+  return "proven_not_executed";
 }
 
 std::string EdgeClient::validate() const {
@@ -620,6 +696,16 @@ std::string EdgeClient::validate() const {
       if (!validClass(c.cls)) return cp + "class must be read_only, undoable or final";
       if (runeCount(c.description) > 1000) return cp + "description is over 1000 characters";
       if (!c.handler) return cp + "no handler";
+      if (!c.delivery.empty() && !validPreset(c.delivery))
+        return cp + "delivery must be online_only, queue_until_expiry, desired_state or confirmed";
+      std::string preset = presetOf(c.delivery, c.cls);
+      if (c.options.maxQueueS < -1 || c.options.maxQueueS > 86400) return cp + "max_queue_s must be 0-86400";
+      if (preset == "online_only" && c.options.maxQueueS > 0) return cp + "max_queue_s must be 0 with online_only";
+      if (!c.tracking.empty() && c.tracking != "journal" && c.tracking != presetTracking(preset))
+        return cp + "tracking may only be made stricter (journal)";
+      if (!c.retry.empty() && c.retry != "never" && c.retry != presetRetry(preset))
+        return cp + "retry may only be made stricter (never)";
+      if (c.options.maxTriggerAgeS > 86400) return cp + "max_trigger_age_s must be 1-86400";
       if (!c.schema.empty()) {
         JsonDocument s;
         std::string e = checkSchema(c.schema, s);
@@ -633,6 +719,9 @@ std::string EdgeClient::validate() const {
       for (size_t k = 0; k < j; ++k)
         if (r->_events[k].name == ev.name) return ep + "declared twice";
       if (runeCount(ev.description) > 1000) return ep + "description is over 1000 characters";
+      if (ev.options.fallbackRam && ev.options.durability != EdgeDurability::Persistent)
+        return ep + "fallback ram is only for persistent events";
+      if (ev.options.maxAgeS > 604800) return ep + "max_age_s must be 1-604800";
       JsonDocument s;
       std::string e = checkSchema(ev.schema, s);
       if (!e.empty()) return ep + "payload " + e;
@@ -647,7 +736,7 @@ std::string EdgeClient::validate() const {
   }
   std::string doc = capabilityDocument();
   if (doc.size() > kMaxDocumentBytes) return "capability document is over 128 KB";
-  if (doc.size() + _fw.size() + 64 > kMaxFrameBytes)
+  if (doc.size() + _fw.size() + 1024 > kMaxFrameBytes)
     return "hello frame would be over " + std::to_string(kMaxFrameBytes / 1024) + " KB (EDGE_MAX_FRAME_BYTES)";
   return "";
 }
@@ -672,6 +761,11 @@ bool EdgeClient::pending(const char* resourceKey, const char* command) const {
   return false;
 }
 
+bool EdgeClient::unavailable(const char* resourceKey, const char* command) const {
+  if (!resourceKey || !command) return false;
+  return !_unavailable[resourceKey][command].isNull();
+}
+
 void EdgeClient::loop() {
   if (_ext) _ext->loop();
   if (_phase == Phase::Idle || _phase == Phase::Revoked || _phase == Phase::Invalid) return;
@@ -693,16 +787,31 @@ void EdgeClient::loop() {
         _phaseAt = now;
         _lastRx = now;
         _closeReason.clear();
+        _closeHint = false;
         JsonDocument hello;
         hello["v"] = kProtocolVersion;
         hello["type"] = "hello";
         hello["fw"] = _fw;
-        // Phase 5: what this client is and supports. "rekey" only with a key store to write new keys to.
+        // What this client is and supports (Phase 5), and its storage (reliability spec 2.1).
         JsonObject dev = hello["device"].to<JsonObject>();
         if (!_hardwareId.empty()) dev["hardware_id"] = _hardwareId;
         dev["lib"] = "edge-arduino/" EDGE_ARDUINO_VERSION;
         JsonArray feats = dev["features"].to<JsonArray>();
         if (_store) feats.add("rekey");
+        if (_journalOn) feats.add("journal");
+        if (_persistOn) feats.add("outbox");
+        dev["boot"] = _boot;
+        dev["generation"] = _generation;
+        if (_journalOn) {
+          JsonObject j = dev["journal"].to<JsonObject>();
+          j["id"] = _journalId;
+          j["slots"] = _journalSlots;
+        }
+        JsonObject ob = dev["outbox"].to<JsonObject>();
+        ob["ram"] = _ramRecords;
+        ob["persistent"] = _persistOn ? _persistSlots : 0;
+        dev["storage"] = serialized(storageHealthJson());
+        _healthEverSent = false;  // the hello carries the storage block
         if (_ext) _ext->hello(hello.as<JsonObject>(), dev, feats);
         hello["capabilities"] = serialized(capabilityDocument());
         status(EdgeStatus::Connected);
@@ -727,26 +836,25 @@ void EdgeClient::loop() {
     default:
       break;
   }
-  // Commands run here, not inside the transport's callback, so handlers may emit events and report state.
-  while (!_queue.empty() && (_phase == Phase::Hello || _phase == Phase::Ready)) {
+  // Commands run here, not inside the transport's callback, so handlers may emit events and report state. Commands
+  // received on a connection that dropped since still run when their epoch is the current one (their answers wait
+  // for the next welcome). A handler that calls loop() itself runs no other command meanwhile.
+  while (!_running && !_queue.empty() && _phase != Phase::Idle && _phase != Phase::Revoked && _phase != Phase::Invalid) {
     Queued q = _queue.front();
-    _queue.erase(_queue.begin());
+    _queue.pop_front();
     handleCommand(q);
   }
+  if (!_resolverDone && !_running) runResolver();
   applyDesired();
   flushStates(false);
-}
-
-void EdgeClient::answerRecheck(JsonArrayConst ids) {
-  for (JsonVariantConst v : ids) {
-    const char* id = v.as<const char*>();
-    if (!id || !id[0]) continue;
-    for (EdgeResource* r : _resources) {
-      if (const std::string* stored = r->findAnswer(id)) {
-        if (sendRaw(*stored)) ++_rechecksAnswered;
-        break;
-      }
-    }
+  expireRecords();
+  pumpOutbox();
+  persistDropReports(false);
+  sendHealth(false);
+  if (_sleepAsk && _phase == Phase::Ready && (idle() || _t.millis() - _sleepAskedAt >= kSleepFlushMs)) {
+    uint32_t s = _sleepAsk;
+    _sleepAsk = 0;
+    finishSleep(s);
   }
 }
 
@@ -798,7 +906,6 @@ void EdgeClient::startAttempt() {
   }
   _phase = Phase::Connecting;
   _phaseAt = _t.millis();
-  _queue.clear();
   status(EdgeStatus::Connecting);
   if (!_t.connect(_host.c_str(), _port, _path.c_str(), _auth.c_str())) {
     log("connect could not start");
@@ -821,9 +928,13 @@ void EdgeClient::dropConnection() {
 
 void EdgeClient::disconnectThunk(void* ctx, int httpStatus) { static_cast<EdgeClient*>(ctx)->handleDisconnect(httpStatus); }
 
+// A connection change. Admissions run from loop(), never from inside a transport callback, so none is in progress
+// here (the admission lock of section 8.5 is the single loop thread); a handler that is running finishes and its ack
+// waits for the next welcome.
 void EdgeClient::handleDisconnect(int httpStatus) {
   if (_phase != Phase::Connecting && _phase != Phase::Hello && _phase != Phase::Ready) return;
-  _queue.clear();
+  for (Record& rec : _records) rec.sent = false;  // unacked records go again on the next connection
+  uint32_t retryAfter = httpStatus == 503 ? _t.retryAfterMs() : 0;
   if (httpStatus == 403 || (_enrollmentPending && httpStatus == 503)) {
     // Provisioned in admin mode: the router refuses the key (403 enrollment_pending) until an admin approves the
     // board. Also after a restart, when the provisioning answer is no longer known.
@@ -848,6 +959,17 @@ void EdgeClient::handleDisconnect(int httpStatus) {
     snprintf(d, sizeof d, "%d", httpStatus);
     status(EdgeStatus::Disconnected, httpStatus ? d : _closeReason.c_str());
   }
+  // The router is shutting down (section 7.3): wait the hint it gave, with no backoff step and no added jitter (the
+  // hint is already spread).
+  if (_closeHint && _closeReason == "server_shutdown") {
+    _closeHint = false;
+    _closeReason.clear();
+    _phase = Phase::Waiting;
+    _phaseAt = _t.millis();
+    _waitMs = _closeHintMs;
+    log("router shutting down: reconnecting in %lu ms", (unsigned long)_waitMs);
+    return;
+  }
   // The key is dead (rotated) or another connection holds it (replaced): no point retrying soon.
   if (_closeReason == "rotated" || _closeReason == "replaced") {
     if (_failures < 5) _failures = 5;
@@ -864,7 +986,13 @@ void EdgeClient::handleDisconnect(int httpStatus) {
     return;
   }
   _closeReason.clear();
+  _closeHint = false;
   scheduleRetry();
+  if (retryAfter) {
+    // A draining router answers 503 with Retry-After: wait that long, at most 60 s.
+    _waitMs = retryAfter < kRetryAfterMaxMs ? retryAfter : kRetryAfterMaxMs;
+    log("refused with Retry-After: reconnecting in %lu ms", (unsigned long)_waitMs);
+  }
 }
 
 void EdgeClient::textThunk(void* ctx, const char* data, size_t len) { static_cast<EdgeClient*>(ctx)->handleText(data, len); }
@@ -893,29 +1021,7 @@ void EdgeClient::handleText(const char* data, size_t len) {
     if (!d["id"].isNull()) pong["id"] = d["id"];
     send(pong);
   } else if (!strcmp(type, "welcome")) {
-    if (d["endpoint_id"].is<const char*>()) _endpointId = d["endpoint_id"].as<const char*>();
-    _accepted.clear();
-    _pending.clear();
-    if (d["accepted"].is<JsonObjectConst>()) _accepted.set(d["accepted"]);
-    if (d["pending"].is<JsonObjectConst>()) _pending.set(d["pending"]);
-    bool first = _phase == Phase::Hello;
-    if (first) {
-      // Phase 4: how many queued commands the server delivers now (only the first welcome of a connection says).
-      _queuedExpected = d["queued"].is<uint32_t>() ? d["queued"].as<uint32_t>() : 0;
-      _commandsHandled = 0;
-    }
-    _phase = Phase::Ready;
-    _failures = 0;
-    _enrollmentPending = false;  // approved
-    if (first) confirmKeyInUse();
-    if (first)
-      for (EdgeResource* r : _resources)
-        if (!r->_state.empty()) r->_statePending = true;
-    status(EdgeStatus::Ready, _endpointId.c_str());
-    if (_ext) _ext->welcome(first);
-    // Commands whose outcome the cloud did not learn (the connection dropped before the ack arrived): answer each id
-    // still in the dedup window with its stored ack. Ids no longer remembered stay unknown in the cloud.
-    if (d["recheck"].is<JsonArrayConst>()) answerRecheck(d["recheck"].as<JsonArrayConst>());
+    handleWelcome(d);
   } else if (!strcmp(type, "desired")) {
     EdgeResource* r = find(d["resource"].as<const char*>());
     if (!r || !d["state"].is<JsonObjectConst>()) {
@@ -928,7 +1034,9 @@ void EdgeClient::handleText(const char* data, size_t len) {
   } else if (!strcmp(type, "command")) {
     if (_queue.size() >= kMaxQueuedCommands) {
       const char* id = d["id"].as<const char*>();
-      if (id) {
+      if (id && d["journal"].as<bool>()) {
+        sendRefusal(id, "journal_busy", "too many commands waiting");
+      } else if (id) {
         JsonDocument a;
         a["v"] = kProtocolVersion;
         a["type"] = "ack";
@@ -939,11 +1047,20 @@ void EdgeClient::handleText(const char* data, size_t len) {
       }
       return;
     }
-    _queue.push_back(Queued{std::string(data, len), now});
+    _queue.push_back(Queued{std::string(data, len), now, _phase == Phase::Hello});
+  } else if (!strcmp(type, "recheck")) {
+    if (_phase == Phase::Ready && d["items"].is<JsonArrayConst>()) answerRecheck(d["items"].as<JsonArrayConst>());
+  } else if (!strcmp(type, "journal_ack")) {
+    for (JsonVariantConst s : d["seqs"].as<JsonArrayConst>()) journalRetire(s.as<long long>());
+  } else if (!strcmp(type, "event_ack")) {
+    handleEventAck(d);
   } else if (!strcmp(type, "rekey")) {
     if (_phase == Phase::Ready && handleRekey(d)) _rekeyReconnect = true;
   } else if (!strcmp(type, "error")) {
     const char* code = d["code"].as<const char*>();
+    const char* id = d["id"].as<const char*>();
+    // An error naming an outbox record: transient refusals keep the record for a resend (section 2.3).
+    if (id && *id && handleRecordError(id, code ? code : "", d["retry_after_ms"].as<uint32_t>())) return;
     log("server error %s: %s", code ? code : "?", d["message"].as<const char*>() ? d["message"].as<const char*>() : "");
     status(EdgeStatus::ServerError, code ? code : "");
   } else if (!strcmp(type, "close")) {
@@ -958,6 +1075,11 @@ void EdgeClient::handleText(const char* data, size_t len) {
       _lastError = "revoked";
       status(EdgeStatus::Revoked);
     } else {
+      if (_closeReason == "server_shutdown" && d["reconnect_after_ms"].is<uint32_t>()) {
+        uint32_t ms = d["reconnect_after_ms"].as<uint32_t>();
+        _closeHint = true;
+        _closeHintMs = ms > 5 * kBackoffMaxMs ? 5 * kBackoffMaxMs : ms;
+      }
       dropConnection();
     }
   } else if (_ext) {
@@ -966,8 +1088,58 @@ void EdgeClient::handleText(const char* data, size_t len) {
   // Unknown types are ignored, so newer servers can add frames.
 }
 
+// A welcome starts a session (the first one on a connection) or updates the accepted declarations (a pushed one).
+// A welcome with another epoch on the same connection is a new session too (a second hello on the same socket).
+void EdgeClient::handleWelcome(JsonDocument& d) {
+  if (d["endpoint_id"].is<const char*>()) _endpointId = d["endpoint_id"].as<const char*>();
+  _accepted.clear();
+  _pending.clear();
+  _unavailable.clear();
+  if (d["accepted"].is<JsonObjectConst>()) _accepted.set(d["accepted"]);
+  if (d["pending"].is<JsonObjectConst>()) _pending.set(d["pending"]);
+  if (d["unavailable"].is<JsonObjectConst>()) _unavailable.set(d["unavailable"]);
+  JsonVariantConst lim = d["limits"];
+  if (lim.is<JsonObjectConst>()) {
+    if (lim["events_per_s"].as<uint32_t>()) _eventsPerS = lim["events_per_s"].as<uint32_t>();
+    if (lim["event_burst"].as<uint32_t>()) _eventBurst = lim["event_burst"].as<uint32_t>();
+    if (lim["replay_per_s"].as<uint32_t>()) _replayPerS = lim["replay_per_s"].as<uint32_t>();
+    if (lim["replay_burst"].as<uint32_t>()) _replayBurst = lim["replay_burst"].as<uint32_t>();
+    if (lim["event_window"].as<uint32_t>()) _window = lim["event_window"].as<uint32_t>();
+  }
+  bool first = _phase == Phase::Hello;
+  long long epoch = d["epoch"].as<long long>();
+  bool newSession = first || (epoch > 0 && epoch != _epoch);
+  uint32_t gen = d["generation"].as<uint32_t>();
+  if (gen > 0) adoptGeneration(gen);
+  if (newSession) {
+    _epoch = epoch;  // commands of any other epoch are refused from now on
+    ++_welcomes;     // records made before this welcome are replays
+    for (Record& rec : _records) rec.sent = false;
+  }
+  if (first) {
+    // Phase 4: how many queued commands the server delivers now (only the first welcome of a connection says).
+    _queuedExpected = d["queued"].is<uint32_t>() ? d["queued"].as<uint32_t>() : 0;
+    _commandsHandled = 0;
+  }
+  _phase = Phase::Ready;
+  _failures = 0;
+  _enrollmentPending = false;  // approved
+  if (first) confirmKeyInUse();
+  if (first)
+    for (EdgeResource* r : _resources)
+      if (!r->_state.empty() && r->_history == EdgeStateHistory::Off) r->_statePending = true;
+  status(EdgeStatus::Ready, _endpointId.c_str());
+  if (_ext) _ext->welcome(first);
+  if (newSession) flushAnswers();  // acks and outcomes of commands that finished while no session was up
+  for (JsonVariantConst s : d["journal_ack"].as<JsonArrayConst>()) journalRetire(s.as<long long>());
+  // Commands whose outcome the platform does not know: one outcome per item, never silence (section 4.5).
+  if (d["recheck"].is<JsonArrayConst>()) answerRecheck(d["recheck"].as<JsonArrayConst>());
+}
+
 bool EdgeClient::idle() const {
-  if (_phase != Phase::Ready || !_queue.empty() || _commandsHandled < _queuedExpected) return false;
+  if (_phase != Phase::Ready) return false;
+  if (_sleepAsk && _t.millis() - _sleepAskedAt >= kSleepFlushMs) return true;
+  if (!_queue.empty() || _commandsHandled < _queuedExpected || !_answers.empty() || !_records.empty()) return false;
   for (const EdgeResource* r : _resources) {
     if (r->_desiredPending) return false;
     if (r->_statePending && !r->_state.empty() && accepted(r->_key.c_str())) return false;  // a report still to send
@@ -978,14 +1150,35 @@ bool EdgeClient::idle() const {
 bool EdgeClient::sleep(uint32_t seconds) {
   if (_phase != Phase::Ready || seconds < 1 || seconds > kMaxSleepSeconds) return false;
   flushStates(false);  // a report that is due goes first (one waiting for its 1 s interval stays: check idle())
+  if (!idle()) {
+    // Unsent records or answers: loop() sends the sleep frame once they are out, or after 5 s.
+    _sleepAsk = seconds;
+    _sleepAskedAt = _t.millis();
+    return true;
+  }
+  return finishSleep(seconds);
+}
+
+bool EdgeClient::finishSleep(uint32_t seconds) {
   JsonDocument s;
   s["v"] = kProtocolVersion;
   s["type"] = "sleep";
   s["for_s"] = seconds;
   if (!send(s)) return false;
   log("going to sleep for %lu s", (unsigned long)seconds);
+  // RAM records still unacknowledged do not survive deep sleep: a drop report covers them if the board stays powered.
+  for (size_t i = 0; i < _records.size();) {
+    Record& rec = _records[i];
+    if (rec.slot < 0 && rec.kind != RecDropped) {
+      noteDropped(rec, 2);
+      removeRecord(i);
+    } else {
+      ++i;
+    }
+  }
   _t.close();
   _queue.clear();
+  for (Record& rec : _records) rec.sent = false;
   // A board that stays awake comes back after the sleep it announced, without counting it as a failure.
   _phase = Phase::Waiting;
   _phaseAt = _t.millis();
@@ -994,64 +1187,186 @@ bool EdgeClient::sleep(uint32_t seconds) {
   return true;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Commands: the receive path of section 4.4.
+
+bool EdgeClient::testFault(int point, JsonDocument& frame) {
+#ifdef EDGE_TEST_HOOKS
+  if (_testFault && _testFault(point, frame.as<JsonObjectConst>())) {
+    log("test fault: dropping the connection after boundary %d", point);
+    dropConnection();
+    return true;
+  }
+#else
+  (void)point;
+  (void)frame;
+#endif
+  return false;
+}
+
+void EdgeClient::sendRefusal(const char* id, const char* code, const char* message) {
+  JsonDocument e;
+  e["v"] = kProtocolVersion;
+  e["type"] = "error";
+  e["code"] = code;
+  e["message"] = message;
+  e["id"] = id;
+  std::string f;
+  serializeJson(e, f);
+  sendAnswer(f);
+}
+
+void EdgeClient::sendAnswer(const std::string& frame) {
+  if (_phase == Phase::Ready && _answers.empty() && sendRaw(frame)) return;
+  if (_answers.size() >= kMaxPendingAnswers) _answers.pop_front();  // the platform rechecks what it did not learn
+  _answers.push_back(frame);
+  if (_phase == Phase::Ready) flushAnswers();
+}
+
+void EdgeClient::flushAnswers() {
+  while (!_answers.empty() && _phase == Phase::Ready) {
+    if (!sendRaw(_answers.front())) return;
+    _answers.pop_front();
+  }
+}
+
+static void sendStage(EdgeClient* c, const char* id, const char* stage, bool (EdgeClient::*sendFn)(JsonDocument&));
+
 void EdgeClient::handleCommand(const Queued& q) {
   ++_commandsHandled;
   JsonDocument d;
   if (deserializeJson(d, q.frame, DeserializationOption::NestingLimit(kJsonNestingLimit))) return;
   const char* id = d["id"].as<const char*>();
   if (!id || !id[0]) return;  // cannot answer without an id
+  long long seq = d["seq"].as<long long>();
+  if (seq > _maxSeqSeen) _maxSeqSeen = seq;
+  bool journal = d["journal"].as<bool>();
+  if (journal) testFault(3, d);  // boundary 3: the device received the frame
 
+  // 1. The session (section 8.5): the epoch of the current welcome, and never before the connection's welcome.
+  _admitting = true;
+  struct Unlock {
+    bool& f;
+    ~Unlock() { f = false; }
+  } unlock{_admitting};
+  if (q.beforeWelcome || _epoch == 0 || d["epoch"].as<long long>() != _epoch) {
+    sendRefusal(id, "stale_session", "the command is for another session");
+    return;
+  }
+  // 2. Admission deadline.
+  JsonVariantConst ttl = d["ttl_ms"];
+  if (!ttl.isNull() && (double)(uint32_t)(_t.millis() - q.receivedAt) >= ttl.as<double>()) {
+    sendRefusal(id, "expired", "the admission deadline passed");
+    return;
+  }
+  const char* rkey = d["resource"].as<const char*>();
+  const char* name = d["command"].as<const char*>();
+  EdgeResource* r = find(rkey);
+  std::string k = std::string(rkey ? rkey : "") + "/" + (name ? name : "");
+
+  // 3. Dedupe: a repeated id is answered from the record without running again.
+  if (journal) {
+    int s = journalFind(id);
+    if (s >= 0) {
+      const JEntry& e = _journal[s];
+      if (e.st == 'x' && !e.unrecorded) {
+        sendStage(this, id, "executing", &EdgeClient::send);
+      } else if (e.st == 'i') {
+        JsonDocument o;
+        o["v"] = kProtocolVersion;
+        o["type"] = "outcome";
+        o["id"] = id;
+        o["seq"] = e.seq;
+        o["status"] = "executing";
+        o["interrupted"] = true;
+        std::string f;
+        serializeJson(o, f);
+        sendAnswer(f);
+      } else {
+        JsonDocument a;
+        a["v"] = kProtocolVersion;
+        a["type"] = "ack";
+        a["id"] = id;
+        bool done = e.st == 'd' || (e.st == 'v' && e.vs == 'd');
+        a["status"] = done ? "done" : "failed";
+        if (e.rt) {
+          a["result"] = nullptr;
+          a["result_truncated"] = true;
+        } else if (!e.r.empty()) {
+          a["result"] = serialized(e.r);
+        }
+        if (!e.e.empty()) a["error"] = e.e;
+        a["replayed"] = true;
+        a["recorded"] = !e.unrecorded;
+        std::string f;
+        serializeJson(a, f);
+        sendAnswer(f);
+      }
+      return;
+    }
+    // 4. Replay protection: a seq at or below the journal's high-water mark that the journal does not hold is a stale
+    // or evicted duplicate.
+    if (seq <= journalHwm()) {
+      sendRefusal(id, "stale_command", "the journal has moved past this command");
+      return;
+    }
+  } else if (r) {
+    if (const EdgeResource::Answer* a = r->findAnswer(id)) {
+      JsonDocument ad;
+      if (!deserializeJson(ad, a->frame)) {
+        ad["replayed"] = true;
+        std::string f;
+        serializeJson(ad, f);
+        sendAnswer(f);
+      }
+      return;
+    }
+  }
+  // 5. Latest-wins: never run an older command after a newer one of the same resource and command.
+  bool latest = d["order"].is<const char*>() && !strcmp(d["order"].as<const char*>(), "latest");
+  if (latest && seq > 0 && seq < latestSeq(k)) {
+    sendRefusal(id, "superseded", "a newer command of the same kind already ran");
+    return;
+  }
+  const EdgeResource::Command* c = (r && name) ? r->findCommand(name) : nullptr;
   JsonDocument a;
   a["v"] = kProtocolVersion;
   a["type"] = "ack";
   a["id"] = id;
-
-  EdgeResource* r = find(d["resource"].as<const char*>());
-  if (!r) {
+  if (!r || !c || (!d["args"].isNull() && !d["args"].is<JsonObjectConst>())) {
     a["status"] = "failed";
-    a["error"] = "unknown_resource";
-    send(a);
+    a["error"] = !r ? "unknown_resource" : !c ? "unknown_command" : "invalid_args";
+    std::string f;
+    serializeJson(a, f);
+    sendAnswer(f);
     return;
   }
-  if (const std::string* stored = r->findAnswer(id)) {
-    sendRaw(*stored);  // a repeated id gets the first answer; the command does not run again
+  if (journal) {
+    runJournaled(d, r, c, id, seq, k);
     return;
   }
-
-  JsonVariantConst ttl = d["ttl_ms"];
-  bool expired = false;
-  if (!ttl.isNull()) {
-    double t = ttl.as<double>();
-    expired = (double)(uint32_t)(_t.millis() - q.receivedAt) >= t;
-  }
-  const char* name = d["command"].as<const char*>();
-  const EdgeResource::Command* c = name ? r->findCommand(name) : nullptr;
-  if (expired) {
-    a["status"] = "failed";
-    a["error"] = "expired";
-  } else if (!c) {
-    a["status"] = "failed";
-    a["error"] = "unknown_command";
-  } else if (!d["args"].isNull() && !d["args"].is<JsonObjectConst>()) {
-    a["status"] = "failed";
-    a["error"] = "invalid_args";
+  // 7. A volatile command runs now.
+  if (latest && seq > 0 && seq > _latest[k]) _latest[k] = seq;
+  _admitting = false;
+  JsonDocument argsDoc;
+  if (d["args"].isNull())
+    argsDoc.to<JsonObject>();
+  else
+    argsDoc.set(d["args"]);
+  JsonDocument resDoc;
+  JsonObject result = resDoc.to<JsonObject>();
+  _runningId = id;
+  _running = true;
+  bool ok = c->handler(argsDoc.as<JsonObject>(), result);
+  _running = false;
+  _runningId.clear();
+  if (ok) {
+    a["status"] = "done";
+    a["result"].set(resDoc.as<JsonVariantConst>());
   } else {
-    JsonDocument argsDoc;
-    if (d["args"].isNull())
-      argsDoc.to<JsonObject>();
-    else
-      argsDoc.set(d["args"]);
-    JsonDocument resDoc;
-    JsonObject result = resDoc.to<JsonObject>();
-    bool ok = c->handler(argsDoc.as<JsonObject>(), result);
-    if (ok) {
-      a["status"] = "done";
-      a["result"].set(resDoc.as<JsonVariantConst>());
-    } else {
-      a["status"] = "failed";
-      const char* e = result["error"].as<const char*>();
-      a["error"] = e ? e : "failed";
-    }
+    a["status"] = "failed";
+    const char* e = result["error"].as<const char*>();
+    a["error"] = e ? e : "failed";
   }
   std::string frame;
   serializeJson(a, frame);
@@ -1062,8 +1377,200 @@ void EdgeClient::handleCommand(const Queued& q) {
     frame.clear();
     serializeJson(a, frame);
   }
-  r->storeAnswer(id, frame);
-  sendRaw(frame);
+  r->storeAnswer(id, seq, frame);
+  _t.poll();  // a drop while the handler ran: the ack waits for the next welcome
+  sendAnswer(frame);
+}
+
+static void sendStage(EdgeClient* c, const char* id, const char* stage, bool (EdgeClient::*sendFn)(JsonDocument&)) {
+  JsonDocument s;
+  s["v"] = EdgeProtocol::kProtocolVersion;
+  s["type"] = "stage";
+  s["id"] = id;
+  s["stage"] = stage;
+  (c->*sendFn)(s);
+}
+
+// Steps 6 and 7 for a journal-tracked command: reserve a slot and two writes, commit the intent, run, commit the
+// outcome, ack (section 4.2, 4.3).
+bool EdgeClient::runJournaled(JsonDocument& d, EdgeResource* r, const EdgeResource::Command* c, const char* id,
+                              long long seq, const std::string& k) {
+  (void)r;
+  if (!_journalOn || !storeHealthy()) {
+    sendRefusal(id, "storage_failed", _journalOn ? "the store failed a write; try again later" : "no persistent journal");
+    return false;
+  }
+  bool evictsUnretired = false;
+  int slot = journalReserve(evictsUnretired);
+  if (slot < 0) {
+    _journalFullSeen = true;
+    sendRefusal(id, "journal_full", "every journal slot holds an unresolved command");
+    sendHealth(true);
+    return false;
+  }
+  if (!takeBudget(2)) {
+    sendRefusal(id, "journal_busy", "the flash write budget is spent; try again later");
+    return false;
+  }
+  if (_phase == Phase::Ready) sendStage(this, id, "received", &EdgeClient::send);
+  const JEntry& old = _journal[slot];
+  JEntry e;
+  e.used = true;
+  e.id = id;
+  e.seq = seq;
+  e.gen = _generation;
+  e.st = 'x';
+  e.k = k;
+  if (old.used && old.gen == _generation) e.em = old.em > old.seq ? old.em : old.seq;
+  if (!writeJournal((uint8_t)slot, e)) {
+    storeFailed();
+    sendRefusal(id, "storage_failed", "the journal write failed");
+    return false;
+  }
+  if (evictsUnretired) ++_evictedUnretired;
+  _journal[slot] = e;
+  _journalFullSeen = false;
+  storeOk();
+  bool latest = d["order"].is<const char*>() && !strcmp(d["order"].as<const char*>(), "latest");
+  if (latest && seq > _latest[k]) _latest[k] = seq;
+  _admitting = false;
+  testFault(4, d);  // boundary 4: intent committed
+  if (_phase == Phase::Ready) sendStage(this, id, "executing", &EdgeClient::send);
+  JsonDocument argsDoc;
+  if (d["args"].isNull())
+    argsDoc.to<JsonObject>();
+  else
+    argsDoc.set(d["args"]);
+  JsonDocument resDoc;
+  JsonObject result = resDoc.to<JsonObject>();
+  testFault(5, d);  // boundary 5: the action starts
+  _runningId = id;
+  _running = true;
+  bool ok = c->handler(argsDoc.as<JsonObject>(), result);
+  _running = false;
+  _runningId.clear();
+  testFault(6, d);  // boundary 6: the action completed
+  JEntry& je = _journal[slot];
+  JsonDocument a;
+  a["v"] = kProtocolVersion;
+  a["type"] = "ack";
+  a["id"] = id;
+  std::string res;
+  if (ok) {
+    a["status"] = "done";
+    serializeJson(resDoc, res);
+    a["result"] = serialized(res);
+    je.st = 'd';
+  } else {
+    a["status"] = "failed";
+    const char* err = result["error"].as<const char*>();
+    a["error"] = err ? err : "failed";
+    je.st = 'f';
+    je.e = err ? err : "failed";
+    if (je.e.size() > 64) je.e.resize(64);
+  }
+  if (ok) {
+    if (res.size() > kJournalResultBytes) {
+      je.rt = true;
+    } else {
+      je.r = res;
+    }
+  }
+  if (journalEntryJson(je).size() > kJournalEntryBytes && !je.r.empty()) {
+    je.r.clear();
+    je.rt = true;
+  }
+  JEntry onFlash = je;
+  bool recorded = writeJournal((uint8_t)slot, onFlash);
+  if (!recorded) {
+    // The flash still says x: after a reboot this command reads interrupted (uncertain), never failed.
+    je.unrecorded = true;
+    storeFailed();
+  } else {
+    storeOk();
+  }
+  a["recorded"] = recorded;
+  std::string frame;
+  serializeJson(a, frame);
+  if (frame.size() > kMaxFrameBytes) {
+    a.remove("result");
+    a["result"] = nullptr;
+    a["result_truncated"] = true;
+    frame.clear();
+    serializeJson(a, frame);
+  }
+  testFault(7, d);  // boundary 7: the outcome is committed
+  _t.poll();
+  sendAnswer(frame);
+  return true;
+}
+
+void EdgeClient::answerRecheck(JsonArrayConst items) {
+  for (JsonVariantConst v : items) {
+    if (v.is<JsonObjectConst>()) answerRecheckItem(v.as<JsonObjectConst>());
+  }
+}
+
+// One recheck item (section 4.5): the device answers what it knows, and proves "never ran" where it can.
+void EdgeClient::answerRecheckItem(JsonObjectConst item) {
+  const char* id = item["id"].as<const char*>();
+  if (!id || !*id) return;
+  long long seq = item["seq"].as<long long>();
+  uint32_t gen = item["generation"].as<uint32_t>();
+  uint32_t boot = item["boot"].as<uint32_t>();
+  const char* tracking = item["tracking"].as<const char*>();
+  bool journal = tracking && !strcmp(tracking, "journal");
+  JsonDocument o;
+  o["v"] = kProtocolVersion;
+  o["type"] = "outcome";
+  o["id"] = id;
+  o["seq"] = seq;
+  int s = gen == _generation ? journalFind(id) : -1;
+  const EdgeResource::Answer* ans = nullptr;
+  if (gen == _generation && s < 0)
+    for (EdgeResource* r : _resources)
+      if ((ans = r->findAnswer(id))) break;
+  if (gen != _generation) {
+    o["status"] = "forgotten";
+  } else if (s >= 0) {
+    const JEntry& e = _journal[s];
+    if (e.st == 'i') {
+      o["status"] = "executing";
+      o["interrupted"] = true;
+    } else if (e.st == 'x' && !e.unrecorded) {
+      o["status"] = "executing";
+    } else {
+      bool done = e.st == 'd' || (e.st == 'v' && e.vs == 'd');
+      o["status"] = done ? "done" : "failed";
+      if (e.rt) {
+        o["result"] = nullptr;
+        o["result_truncated"] = true;
+      } else if (!e.r.empty()) {
+        o["result"] = serialized(e.r);
+      }
+      if (!e.e.empty()) o["error"] = e.e;
+      if (e.st == 'v') o["resolved"] = true;
+      if (e.unrecorded) o["recorded"] = false;
+    }
+  } else if (ans) {
+    JsonDocument a;
+    deserializeJson(a, ans->frame);
+    o["status"] = a["status"];
+    if (!a["result"].isNull()) o["result"] = a["result"];
+    if (!a["error"].isNull()) o["error"] = a["error"];
+  } else if (_runningId == id) {
+    o["status"] = "executing";
+  } else if (journal && seq > journalEvictedMax()) {
+    o["status"] = "not_executed";
+  } else if (!journal && boot == _boot && seq > _maxSeqSeen) {
+    o["status"] = "not_executed";
+  } else {
+    o["status"] = "forgotten";
+  }
+  std::string f;
+  serializeJson(o, f);
+  sendAnswer(f);
+  ++_rechecksAnswered;
 }
 
 bool EdgeClient::send(JsonDocument& doc) {
@@ -1078,10 +1585,12 @@ bool EdgeClient::sendRaw(const std::string& frame) {
   return _t.sendText(frame.data(), frame.size());
 }
 
+// Plain state (resources without state history): the latest state, at most once a second, with sseq for ordering.
 void EdgeClient::flushStates(bool force) {
   if (_phase != Phase::Ready) return;
   uint32_t now = _t.millis();
   for (EdgeResource* r : _resources) {
+    if (r->_history != EdgeStateHistory::Off) continue;
     if (!r->_statePending || r->_state.empty() || !accepted(r->_key.c_str())) continue;
     if (!force && r->_stateEverSent && now - r->_stateSentAt < kStateIntervalMs) continue;
     JsonDocument d;
@@ -1089,7 +1598,10 @@ void EdgeClient::flushStates(bool force) {
     d["type"] = "state";
     d["resource"] = r->_key;
     d["state"] = serialized(r->_state);
+    d["sseq"] = _sseq + 1;
+    d["age_ms"] = now - r->_stateAt;
     if (send(d)) {
+      ++_sseq;
       r->_statePending = false;
       r->_stateEverSent = true;
       r->_stateSentAt = now;
@@ -1097,27 +1609,26 @@ void EdgeClient::flushStates(bool force) {
   }
 }
 
-bool EdgeClient::takeEventToken() {
-  eventTokens();
-  if (_tokens < 1000) return false;
-  _tokens -= 1000;
+bool EdgeClient::takeToken(uint32_t& milli, uint32_t& at, uint32_t perS, uint32_t burst) {
+  uint32_t now = _t.millis();
+  uint32_t elapsed = now - at;
+  if (elapsed > 100000) elapsed = 100000;
+  at = now;
+  milli += elapsed * perS;  // milli-tokens: perS tokens/s = perS milli-tokens/ms
+  if (milli > burst * 1000) milli = burst * 1000;
+  if (milli < 1000) return false;
+  milli -= 1000;
   return true;
 }
 
 size_t EdgeClient::eventTokens() {
   uint32_t now = _t.millis();
   uint32_t elapsed = now - _tokensAt;
-  if (elapsed > 10000) elapsed = 10000;
+  if (elapsed > 100000) elapsed = 100000;
   _tokensAt = now;
-  _tokens += elapsed * kEventRatePerSecond;  // milli-tokens: 10 tokens/s = 10 milli-tokens/ms
-  if (_tokens > kEventBurst * 1000) _tokens = kEventBurst * 1000;
+  _tokens += elapsed * _eventsPerS;
+  if (_tokens > _eventBurst * 1000) _tokens = _eventBurst * 1000;
   return _tokens / 1000;
-}
-
-std::string EdgeClient::makeEventKey() {
-  char buf[32];
-  snprintf(buf, sizeof buf, "%s-%lu", _bootId.c_str(), (unsigned long)++_eventCounter);
-  return buf;
 }
 
 void EdgeClient::status(EdgeStatus s, const char* detail) {

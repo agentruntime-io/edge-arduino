@@ -44,6 +44,10 @@ class EdgeTransport {
   // still reach the server (the sleep frame is sent just before close()).
   virtual void close() = 0;
 
+  // The Retry-After of the last refused handshake (503 from a draining router), in milliseconds; 0 when it had none
+  // or the adapter cannot read response headers. The core then waits min(Retry-After, 60 s) instead of its backoff.
+  virtual uint32_t retryAfterMs() { return 0; }
+
   // True when the transport keeps the connection alive itself and notices a dead server (MQTT keepalive). The core
   // then does not reconnect after 90 s without a frame: the server sends no pings on such a transport.
   virtual bool ownsKeepalive() { return false; }

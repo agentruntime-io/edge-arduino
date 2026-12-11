@@ -56,6 +56,8 @@ struct FakeTransport : public EdgeTransport {
   bool ownsKeepaliveFlag = false;  // act like an MQTT transport
   bool ownsKeepalive() override { return ownsKeepaliveFlag; }
   uint32_t random32() override { return rnd; }
+  uint32_t retryAfter = 0;  // Retry-After of the next refused handshake
+  uint32_t retryAfterMs() override { return retryAfter; }
 
   // Test helpers.
   void open() { isOpen = true; }

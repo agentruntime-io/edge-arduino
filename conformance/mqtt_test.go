@@ -169,7 +169,7 @@ func TestMQTTModeFramesBothWays(t *testing.T) {
 		t.Fatalf("suback %v", sa.ReasonCodes)
 	}
 	m.send(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1}, PacketID: 2,
-		TopicName: upTopic("ep_conformance"), Payload: []byte(`{"v":1,"type":"hello","fw":"t","capabilities":{}}`)})
+		TopicName: upTopic("ep_conformance"), Payload: []byte(`{"v":2,"type":"hello","fw":"t","capabilities":{}}`)})
 	m.expect(packets.Puback)
 	select {
 	case f := <-c.frames:
@@ -179,7 +179,7 @@ func TestMQTTModeFramesBothWays(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("hello not delivered")
 	}
-	if err := c.send(map[string]any{"v": 1, "type": "welcome", "endpoint_id": "ep_conformance"}); err != nil {
+	if err := c.send(map[string]any{"v": 2, "type": "welcome", "endpoint_id": "ep_conformance"}); err != nil {
 		t.Fatal(err)
 	}
 	pk := m.expect(packets.Publish)

@@ -296,7 +296,7 @@ func (s *wsStream) Write(p []byte) (int, error) {
 func (s *wsStream) Close() error { return s.c.Close() }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Check 11 (both modes, optional): the sleep cycle. A client that sends {"v":1,"type":"sleep","for_s":N} must use a
+// Check 11 (both modes, optional): the sleep cycle. A client that sends {"v":2,"type":"sleep","for_s":N} must use a
 // whole number of seconds from 1 to 7 days and close the connection within 5 s. A client that never sleeps skips it.
 
 const maxSleepSeconds = 7 * 24 * 3600
