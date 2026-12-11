@@ -111,7 +111,8 @@ another `v` and frame types you do not know.
 | A desired state is set (after every `welcome` and on every change) | apply it, then `{"v":1,"type":"state",…}` | `{"v":1,"type":"desired","resource":"relay1","state":{"relay":true}}` |
 | Outcomes the platform did not learn | the stored `ack` for each `id` you still remember | `welcome.recheck`: `["cmd_…", …]` |
 | A message was refused | | `{"v":1,"type":"error","code":"…","message":"…"}` |
-| The server closes you | | `{"v":1,"type":"close","reason":"revoked"}` (or `rotated`, `replaced`, `server_shutdown`) |
+| The server closes you | | `{"v":1,"type":"close","reason":"revoked"}` (or `rotated`, `replaced`, `rekey`, `server_shutdown`) |
+| A new key arrives (only if your hello said `rekey`) | store it in your next slot, then `{"v":1,"type":"rekey_ack","id":"rk_…"}` | `{"v":1,"type":"rekey","id":"rk_…","key":"are_…"}` |
 
 `welcome.accepted` and `welcome.pending` map each resource key to the command names that are usable or waiting for
 an admin's approval, for example `"accepted":{"relay1":["set_relay"]}`. A resource listed in `accepted` may send
@@ -165,6 +166,7 @@ most 16 KB with only local `$ref`s; no other fields; the whole document at most 
   (n = 0 after a `welcome`), wait a random time in [cap/2, cap] with cap = min(60 s, 2^(n+1) s): 1–2 s, 2–4 s, 4–8 s,
   8–16 s, 16–32 s, then 30–60 s. Never in a tight loop.
 - After `close` with `rotated` or `replaced`, wait at least 30 s (the key is dead, or another connection holds it).
+  After `close` with `rekey` (you just acked a new key), reconnect at once with the new key.
   After `close` with `revoked`, stop reconnecting until the key is changed.
 - Drop the connection and reconnect when no frame arrives for 90 s (three missed pings), when the handshake does not
   finish in 30 s, or when no `welcome` arrives within 30 s of `hello`.
@@ -199,8 +201,22 @@ survives a power cut **before** using it, then connect with it; never send the p
 Refusals: `400 invalid_hardware_id`, `401 invalid_provisioning_key` (unknown, revoked or expired, one answer),
 `403 hardware_not_allowed`, `403 quota_exhausted`, `409 already_provisioned`: retry after minutes, not seconds;
 `429 rate_limited` (wait at least 60 s) and `503`: back off as for a connect. With `status` `pending`, the connect is
-refused until an admin approves the board; keep retrying with backoff. Keep two key slots (current and next) if you
-want to support key rotation later.
+refused until an admin approves the board (the connect answers `403` with body `enrollment_pending`); keep retrying
+with backoff.
+
+### Device block and key rotation (optional)
+
+`hello` may carry `"device": {"hardware_id": "…", "lib": "my-port/0.1", "features": ["rekey"]}` (an object of at most
+8 KB; feature names `[a-z][a-z0-9_]*`). Announce `rekey` only if you can store a new key so that it survives a power
+cut, in a second slot. Then:
+
+- On `rekey`: write the key to your **next** slot and commit, then send `rekey_ack` with the frame's `id`. If you
+  cannot store it, send nothing (the old key keeps working; the platform tries again later).
+- On `close` `rekey`: reconnect at once with the next key.
+- At boot: try the next slot first; on `401` erase it and use the current slot at once.
+- After a `welcome` on a connection made with the next key: store it as current, then erase the next slot.
+
+The platform accepts both keys until the new one has been used once, then refuses the old one.
 
 ## 4. Conformance checklist
 

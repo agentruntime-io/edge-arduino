@@ -115,6 +115,7 @@ const char* edgeStatusName(EdgeStatus s) {
     case EdgeStatus::Provisioned: return "provisioned";
     case EdgeStatus::ProvisioningRefused: return "provisioning_refused";
     case EdgeStatus::EnrollmentPending: return "enrollment_pending";
+    case EdgeStatus::KeyRotated: return "key_rotated";
   }
   return "?";
 }
@@ -239,12 +240,120 @@ EdgeClient::~EdgeClient() {
   for (EdgeResource* r : _resources) delete r;
 }
 
+// The endpoint id inside an endpoint key (are_<endpoint id>_<random>), "" when the key is not shaped like one.
+static std::string keyEndpoint(const std::string& key) {
+  if (key.rfind("are_", 0) != 0 || key.size() > kMaxKeyBytes) return "";
+  size_t last = key.rfind('_');
+  if (last == std::string::npos || last <= 4 || last + 1 >= key.size()) return "";
+  return key.substr(4, last - 4);
+}
+
+// The keys to try, best first: the stored next key (a rotation that was not confirmed yet), the stored current key,
+// then the compiled-in key. Stored keys of another endpoint than the compiled-in key are skipped (the sketch was
+// flashed for another endpoint).
+void EdgeClient::loadKeyCandidates(const std::string& compiled) {
+  _candidates.clear();
+  _candidate = 0;
+  std::string want = keyEndpoint(compiled);
+  auto add = [&](const std::string& k) {
+    std::string ep = keyEndpoint(k);
+    if (ep.empty() || (!want.empty() && ep != want)) return;
+    for (auto& c : _candidates)
+      if (c == k) return;
+    _candidates.push_back(k);
+  };
+  if (_store) {
+    std::string next, cur;
+    if (_store->load(EdgeKeyStore::Next, next)) add(next);
+    if (_store->load(EdgeKeyStore::Current, cur)) add(cur);
+  }
+  if (!compiled.empty()) {
+    if (keyEndpoint(compiled).empty()) {
+      _candidates.push_back(compiled);  // not shaped like an endpoint key: the server decides
+    } else {
+      add(compiled);
+    }
+  }
+}
+
+// After a 401: try the next candidate key at once. A refused stored next key is erased (the platform discarded it).
+bool EdgeClient::nextKeyCandidate() {
+  if (_candidate + 1 >= _candidates.size()) return false;
+  std::string refused = _candidates[_candidate];
+  std::string next;
+  if (_store && _store->load(EdgeKeyStore::Next, next) && next == refused) {
+    _store->erase(EdgeKeyStore::Next);
+    log("the stored next key was refused; using the current key");
+  }
+  ++_candidate;
+  _key = _candidates[_candidate];
+  _auth = "Bearer " + _key;
+  return true;
+}
+
+// After a welcome: the key in use is the one to keep. Store it as current first, then drop the next slot, so a power
+// cut between the two writes leaves the new key in both slots (never no key).
+void EdgeClient::confirmKeyInUse() {
+  if (!_store || _key.empty()) return;
+  std::string cur, next;
+  bool haveCur = _store->load(EdgeKeyStore::Current, cur);
+  bool haveNext = _store->load(EdgeKeyStore::Next, next);
+  bool rotated = false;
+  if (!haveCur || cur != _key) {
+    if (!_store->save(EdgeKeyStore::Current, _key.c_str())) {
+      log("the key in use could not be stored as current");
+      return;
+    }
+    rotated = haveCur;
+  }
+  if (haveNext && next == _key) _store->erase(EdgeKeyStore::Next);
+  _candidates.assign(1, _key);
+  _candidate = 0;
+  if (rotated) {
+    log("key rotated");
+    status(EdgeStatus::KeyRotated);
+  }
+}
+
+// A rekey frame: the platform sent a new key on this authenticated connection. Store it in the next slot (committed),
+// then ack; the server closes with reason "rekey" and the client reconnects at once with the new key. Not stored:
+// no ack, the old key keeps working and the platform sends another key later.
+bool EdgeClient::handleRekey(JsonDocument& d) {
+  const char* id = d["id"].as<const char*>();
+  const char* key = d["key"].as<const char*>();
+  if (!_store || !id || !*id || !key) return false;
+  std::string k = key;
+  std::string ep = keyEndpoint(k);
+  if (ep.empty() || ep != keyEndpoint(_key) || k == _key) {
+    log("rekey frame with a key that is not a new key of this endpoint; ignored");
+    return false;
+  }
+  if (!_store->save(EdgeKeyStore::Next, key)) {
+    log("rekey: the new key could not be stored; keeping the current key");
+    return false;
+  }
+  std::string cur = _key;
+  _candidates.clear();
+  _candidates.push_back(k);
+  _candidates.push_back(cur);
+  _candidate = 0;
+  JsonDocument a;
+  a["v"] = kProtocolVersion;
+  a["type"] = "rekey_ack";
+  a["id"] = id;
+  send(a);
+  log("rekey: new key stored; waiting for the server to close");
+  return true;
+}
+
 bool EdgeClient::begin(const char* key, const char* host, uint16_t port, const char* path) {
   _host = host ? host : "router.agentruntime.io";
   _port = port;
   _path = path ? path : "/v1/edge/connect";
-  _key = key ? key : "";
+  loadKeyCandidates(key ? key : "");
+  _key = _candidates.empty() ? "" : _candidates[0];
   _auth = "Bearer " + _key;
+  _rekeyReconnect = false;
   if (_fw.empty()) _fw = "edge-arduino/" EDGE_ARDUINO_VERSION;
   _t.onText(&EdgeClient::textThunk, this);
   _t.onDisconnect(&EdgeClient::disconnectThunk, this);
@@ -280,10 +389,10 @@ bool EdgeClient::beginProvisioned(const char* provisioningKey, const char* hardw
   _hardwareId = hardwareId ? hardwareId : "";
   _provisionPath = provisionPath ? provisionPath : "/v1/edge/provision";
   _enrollmentPending = false;
-  std::string stored;
-  bool have = store.load(EdgeKeyStore::Current, stored) && stored.rfind("are_", 0) == 0;
-  // begin() sets up the transport, the boot id and the first attempt; with no stored key that attempt provisions.
-  begin(have ? stored.c_str() : "", host, port, path);
+  // begin() loads the stored keys (next, then current), sets up the transport, the boot id and the first attempt;
+  // with no stored key that attempt provisions.
+  begin("", host, port, path);
+  bool have = !_key.empty();
   _needProvision = !have;
   if (have) return true;
   if (_provisioningKey.rfind("arp_", 0) != 0) {
@@ -366,6 +475,8 @@ void EdgeClient::provisionAttempt() {
     }
     _key = key;
     _auth = "Bearer " + _key;
+    _candidates.assign(1, _key);
+    _candidate = 0;
     _needProvision = false;
     _failures = 0;
     _endpointId = epId ? epId : "";
@@ -412,8 +523,11 @@ void EdgeClient::setKey(const char* key) {
   if (k == _key) return;  // after "revoked", only a different key resumes
   _key = k;
   _auth = "Bearer " + _key;
+  _candidates.assign(1, _key);
+  _candidate = 0;
   if (_store && !_key.empty()) {
     if (!_store->save(EdgeKeyStore::Current, _key.c_str())) log("the new key could not be stored");
+    _store->erase(EdgeKeyStore::Next);  // a rotation in progress is superseded
     _needProvision = false;
   }
   if (_phase == Phase::Idle || _phase == Phase::Invalid) return;
@@ -573,6 +687,12 @@ void EdgeClient::loop() {
         hello["v"] = kProtocolVersion;
         hello["type"] = "hello";
         hello["fw"] = _fw;
+        // Phase 5: what this client is and supports. "rekey" only with a key store to write new keys to.
+        JsonObject dev = hello["device"].to<JsonObject>();
+        if (!_hardwareId.empty()) dev["hardware_id"] = _hardwareId;
+        dev["lib"] = "edge-arduino/" EDGE_ARDUINO_VERSION;
+        JsonArray feats = dev["features"].to<JsonArray>();
+        if (_store) feats.add("rekey");
         hello["capabilities"] = serialized(capabilityDocument());
         status(EdgeStatus::Connected);
         if (!send(hello)) dropConnection();
@@ -652,6 +772,11 @@ void EdgeClient::applyDesired() {
 }
 
 void EdgeClient::startAttempt() {
+  // The key to try now: after a rekey the new one, after a 401 on a stored key the next candidate.
+  if (_candidate < _candidates.size() && _candidates[_candidate] != _key) {
+    _key = _candidates[_candidate];
+    _auth = "Bearer " + _key;
+  }
   std::string err = validate();
   if (!err.empty()) {
     _phase = Phase::Invalid;
@@ -688,10 +813,19 @@ void EdgeClient::disconnectThunk(void* ctx, int httpStatus) { static_cast<EdgeCl
 void EdgeClient::handleDisconnect(int httpStatus) {
   if (_phase != Phase::Connecting && _phase != Phase::Hello && _phase != Phase::Ready) return;
   _queue.clear();
-  if (_enrollmentPending && (httpStatus == 403 || httpStatus == 503)) {
-    // Provisioned in admin mode: the router refuses the key until an admin approves the board.
+  if (httpStatus == 403 || (_enrollmentPending && httpStatus == 503)) {
+    // Provisioned in admin mode: the router refuses the key (403 enrollment_pending) until an admin approves the
+    // board. Also after a restart, when the provisioning answer is no longer known.
+    _enrollmentPending = true;
     _lastError = "enrollment_pending";
     status(EdgeStatus::EnrollmentPending, httpStatus == 403 ? "403" : "503");
+  } else if (httpStatus == 401 && nextKeyCandidate()) {
+    // A stored key the platform no longer takes (a rotation it discarded): the next key, at once.
+    _closeReason.clear();
+    _phase = Phase::Waiting;
+    _phaseAt = _t.millis();
+    _waitMs = 0;
+    return;
   } else if (httpStatus == 401) {
     _lastError = "unauthorized";
     status(EdgeStatus::Unauthorized, "401");
@@ -706,6 +840,17 @@ void EdgeClient::handleDisconnect(int httpStatus) {
   // The key is dead (rotated) or another connection holds it (replaced): no point retrying soon.
   if (_closeReason == "rotated" || _closeReason == "replaced") {
     if (_failures < 5) _failures = 5;
+  }
+  // Closed after a rekey we acked: reconnect at once with the new key (Phase 5 part D).
+  if (_closeReason == "rekey" && _rekeyReconnect) {
+    _rekeyReconnect = false;
+    _closeReason.clear();
+    _failures = 0;
+    _phase = Phase::Waiting;
+    _phaseAt = _t.millis();
+    _waitMs = 0;
+    log("reconnecting at once with the new key");
+    return;
   }
   _closeReason.clear();
   scheduleRetry();
@@ -746,6 +891,7 @@ void EdgeClient::handleText(const char* data, size_t len) {
     _phase = Phase::Ready;
     _failures = 0;
     _enrollmentPending = false;  // approved
+    if (first) confirmKeyInUse();
     if (first)
       for (EdgeResource* r : _resources)
         if (!r->_state.empty()) r->_statePending = true;
@@ -777,6 +923,8 @@ void EdgeClient::handleText(const char* data, size_t len) {
       return;
     }
     _queue.push_back(Queued{std::string(data, len), now});
+  } else if (!strcmp(type, "rekey")) {
+    if (_phase == Phase::Ready && handleRekey(d)) _rekeyReconnect = true;
   } else if (!strcmp(type, "error")) {
     const char* code = d["code"].as<const char*>();
     log("server error %s: %s", code ? code : "?", d["message"].as<const char*>() ? d["message"].as<const char*>() : "");
