@@ -99,6 +99,21 @@ typedef std::function<bool(JsonObject args, JsonObject result)> EdgeCommandHandl
 typedef std::function<bool(JsonObject desired, JsonObject state)> EdgeDesiredHandler;
 
 class EdgeClient;
+class EdgeOta;
+class EdgeOtaPlatform;
+struct EdgeOtaOffer;
+
+// An optional module that rides on the connection (over-the-air updates, EdgeOta.h). Called from loop() and the
+// frame handler: hello() may add fields to hello and its device block, frame() gets frame types the core does not
+// know (true when handled), welcome() runs after every welcome, loop() on every loop() call (also while stopped).
+class EdgeClientExtension {
+ public:
+  virtual ~EdgeClientExtension() {}
+  virtual void hello(JsonObject hello, JsonObject device, JsonArray features) = 0;
+  virtual bool frame(const char* type, JsonDocument& frame) = 0;
+  virtual void welcome(bool first) = 0;
+  virtual void loop() = 0;
+};
 
 class EdgeResource {
  public:
@@ -198,6 +213,18 @@ class EdgeClient {
   void setKey(const char* key);
   void setFirmwareVersion(const char* fw) { _fw = fw ? fw : ""; }
 
+  // Signed over-the-air updates (Phase 5 part C, EdgeOta.h). product: the name compiled into this firmware;
+  // publicKeyPem: the workspace's signing public key (ECDSA P-256 PEM); securityVersion: this image's anti-downgrade
+  // number. False when the key or product is invalid or the board has no update slot. On ESP32 AgentRuntimeEdge has
+  // enableOta(product, pem, securityVersion) with the board's platform built in.
+  bool enableOta(const char* product, const char* publicKeyPem, uint32_t securityVersion, EdgeOtaPlatform& platform);
+  // A second trusted signing key, for a key changeover. Call after enableOta().
+  bool addOtaKey(const char* publicKeyPem);
+  // Asked before an offer that passed every check is installed; return false to defer it (the platform offers it
+  // again after retryAfterS, default 900). Call after enableOta().
+  void onOta(std::function<bool(const EdgeOtaOffer&)> cb, uint32_t retryAfterS = 900);
+  EdgeOta* ota() { return _ota; }
+
   // Declare a device resource. Declare everything before the first loop(); the capability document is sent in hello.
   EdgeResource& device(const char* key, const char* name = nullptr);
   EdgeResource* find(const char* key);
@@ -231,6 +258,7 @@ class EdgeClient {
 
  private:
   friend class EdgeResource;
+  friend class EdgeOta;
   enum class Phase { Idle, Waiting, Connecting, Hello, Ready, Revoked, Invalid };
   struct Queued {
     std::string frame;
@@ -292,4 +320,7 @@ class EdgeClient {
   bool _rekeyReconnect = false;
   std::function<void(EdgeStatus, const char*)> _onStatus;
   void (*_log)(const char*) = nullptr;
+  // Optional module (owned) and its OTA view, set by enableOta().
+  EdgeClientExtension* _ext = nullptr;
+  EdgeOta* _ota = nullptr;
 };

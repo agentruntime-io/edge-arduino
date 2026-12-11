@@ -144,6 +144,63 @@ rotates by itself: the Console lists the endpoint for manual rotation ("Rotate n
 on ESP32 flash encryption with NVS encryption, and use the provisioning key's hardware-id allowlist or `admin` mode for
 sensitive fleets. A stolen board is handled by revoking its endpoint.
 
+## Over-the-air updates (ESP32)
+
+The workspace signs firmware with its own key (`agentruntime firmware keygen | sign | upload`; the private key never
+reaches the platform) and starts a rollout in the Console. Firmware that trusts the public key takes the update by
+itself:
+
+```cpp
+static const char SIGNING_KEY[] = R"(-----BEGIN PUBLIC KEY-----
+…the workspace's signing public key (ECDSA P-256)…
+-----END PUBLIC KEY-----
+)";
+
+edge.setFirmwareVersion("1.4.0");           // must equal the "version" in the image's signed manifest
+edge.enableOta("pump-ctl", SIGNING_KEY, 3); // product name, trusted key, this image's security_version
+edge.addOtaKey(NEXT_SIGNING_KEY);           // optional: a second trusted key for a key changeover
+edge.onOta([](const EdgeOtaOffer& o) {      // optional: return false to defer (offered again in 15 minutes)
+  return !busy;
+});
+```
+
+What happens (`examples/OtaRelay`):
+
+1. `hello` announces `ota`: product, target (the chip, e.g. `esp32`, `esp32s3`), the trusted key ids, the security
+   version and the update slot's size. The platform only offers images that fit all of these.
+2. An offer is checked before anything is downloaded, in this order: the manifest names a trusted key
+   (`untrusted_key`), the ECDSA P-256 signature over the exact manifest bytes (`bad_signature`), the manifest is valid
+   canonical JSON (`invalid_manifest`), product (`wrong_product`), target (`wrong_target`), security version not lower
+   than the stored one (`security_version_too_low`), size fits the slot (`too_large`). Free heap under 60 KB:
+   `low_memory`. Refusals are reported as `ota_status` `failed` with that error.
+3. `onOta` (if set) may defer. Then the image streams from the router (`GET /v1/edge/firmware/<id>` with the endpoint
+   key, a second TLS client with the same pinned roots) into the other app slot, SHA-256 computed while writing.
+   Progress goes up every 10%; a dropped download resumes with `Range` (5 tries); `ota_cancel` stops it. Only a
+   matching hash (else `hash_mismatch`) and a valid app image (else `write_failed`) switch the boot slot.
+4. The board restarts into the new image. The first `hello` says `ota: {id, result: "booted"}` and the new `fw`; after
+   the first `welcome` the library confirms the image, stores its security version and sends `confirmed`.
+5. If the new image does not reach a `welcome` within 3 boots or 10 minutes, the board boots the old image again and
+   reports `rolled_back`. With the Arduino-ESP32 bootloader's app rollback (on in cores 3.x and 4.0) a reset before
+   the first welcome already rolls back (see PORTING.md, "Over-the-air updates on ESP32").
+
+**Partitions.** The default 4 MB table ("Default 4MB with spiffs") has two app slots of 1.25 MB (1,310,720 bytes);
+`examples/OtaRelay` uses about 1.26 MB of it, so there is little room. For bigger images pick "Minimal SPIFFS (1.9MB
+APP with OTA/190KB SPIFFS)" (Tools > Partition Scheme, or `--fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs`) or
+a custom `partitions.csv` with two `ota_0`/`ota_1` app partitions of equal size and an `otadata` partition. A table
+without a second app slot cannot take updates (`ota` is not announced). Every image you deliver over the air must call
+`enableOta()` itself, or it can never be updated again (and is rolled back at its next reset).
+
+**Security version.** `security_version` is the anti-downgrade number. The board keeps the highest confirmed one in
+NVS (namespace `ar_ota`) and refuses any image with a lower number, so raise it when an old image must never be
+installed again (a security fix). Images that should stay interchangeable (and a fleet "Roll back") keep the same
+number.
+
+**Hardening.** The library checks signatures before booting anything, but physical attacks are the customer's job:
+turn on ESP32 secure boot (the bootloader then also checks each app's signature) and flash encryption for production
+boards, and use eFuse anti-rollback (`CONFIG_BOOTLOADER_APP_ANTI_ROLLBACK`, needs a custom bootloader build) if the
+security version must survive someone erasing NVS. Pico W and Pico 2 W: over-the-air updates are not supported yet;
+`enableOta()` returns false there and nothing is announced.
+
 ## API
 
 | Call | |
@@ -163,6 +220,8 @@ sensitive fleets. A stolen board is handled by revoking its endpoint.
 | `edge.forgetStoredKey()`, `edge.hasKey()`, `edge.enrollmentPending()` | Provisioning state |
 | `edge.setKey(key)`, `edge.setFirmwareVersion(fw)`, `edge.end()` | With a key store, `setKey()` also stores the key |
 | `edge.useKeyStore(store)` (before `begin(key)`), `edge.rotatesKeys()` | Automatic key rotation for a compiled-in key (see above) |
+| `edge.enableOta(product, publicKeyPem, securityVersion)` (ESP32) | Signed over-the-air updates (see above); other boards: `EdgeClient::enableOta(…, platform)` with an `EdgeOtaPlatform` |
+| `edge.addOtaKey(pem)`, `edge.onOta(cb, retryAfterS = 900)`, `edge.ota()` | Second trusted key; defer offers; state (`ota()->phase()`, `securityVersion()`) |
 | `edge.transport().useTls(false)`, `edge.transport().setCACert(pem)` | Adapter options, ESP32 and Pico (plain `ws://` only for the local test server) |
 | `edge.transport().setNtpServers(a, b)`, `setNtpTimeoutMs(ms)`, `clockSource()` | Pico adapter: clock before TLS (`clockSourceName()` gives `ntp`, `build_time`, `already_set`) |
 
@@ -201,6 +260,13 @@ The server also answers `POST /v1/edge/provision` for provisioning key `arp_pk_c
 with the test endpoint key, and reports an optional check `P` when the client provisions: it must trade the key once,
 then connect with the stored key. `PROVISION=1 scripts/run-conformance.sh` runs the host build that way.
 
+`-ota` runs five over-the-air update checks instead of the checklist (O1-O5): the `ota` block in `hello`, refusing an
+image with a bad signature, the status sequence of a signed update served at `/v1/edge/firmware/<id>` (the first
+download is cut off halfway, so the client must resume with `Range`), and after the restart `hello` with
+`ota: {id, result: "booted"}` and `ota_status` `confirmed`. The image is signed with the published test key "a" of
+`test/vectors/ota_vectors.json` (the `OtaRelay` example trusts it until you replace it). `OTA=1
+scripts/run-conformance.sh` runs the host build that way.
+
 ## Tests
 
 ```sh
@@ -209,7 +275,11 @@ scripts/run-conformance.sh      # the core over real sockets against the conform
 scripts/compile-boards.sh       # compile the examples for ESP32, Pico W, Pico 2 W (Arm and RISC-V) with arduino-cli
 ```
 
-The host tests run twice: with the default 64 KB frame cap and with the 16 KB cap of the RP2040 build.
+The host tests run twice: with the default 64 KB frame cap and with the 16 KB cap of the RP2040 build. The
+over-the-air suite (`test/host/test_ota.cpp`) runs every case of the shared manifest vectors
+(`test/vectors/ota_vectors.json`, the same file as the platform and the CLI) and the whole update flow against a fake
+platform; it fetches mbedTLS 3.6 into `build/third_party` the first time (the ESP32 core ships mbedTLS 3.6 in 3.x and
+4.1 in 4.0; the library uses only APIs both have).
 
 ## Porting
 

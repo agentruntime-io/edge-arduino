@@ -19,6 +19,7 @@
 #include "edge/EdgeTransport.h"
 
 #if defined(ARDUINO_ARCH_ESP32)
+#include "edge/EdgeEsp32Ota.h"
 #include "edge/EdgeEsp32Provisioning.h"
 #include "edge/EdgeEsp32Transport.h"
 
@@ -54,6 +55,16 @@ class AgentRuntimeEdge : private EdgeProtocol::Esp32TransportHolder, public Edge
   }
   using EdgeClient::beginProvisioned;
 
+  // Signed over-the-air updates (README, "Over-the-air updates"): the image goes into the other OTA app slot and is
+  // downloaded with the same TLS settings as the WebSocket. Call in setup(), before or after begin().
+  bool enableOta(const char* product, const char* publicKeyPem, uint32_t securityVersion) {
+    static EdgeEsp32OtaPlatform platform;  // created on first use: sketches without OTA do not link it
+    platform.useTls(_esp32Transport.tls());
+    platform.setCACert(_esp32Transport.caCert());
+    return EdgeClient::enableOta(product, publicKeyPem, securityVersion, platform);
+  }
+  using EdgeClient::enableOta;
+
  private:
   std::string _hardwareId;
 };
@@ -73,6 +84,9 @@ class AgentRuntimeEdge : private EdgeProtocol::PicoTransportHolder, public EdgeC
  public:
   AgentRuntimeEdge() : EdgeClient(_picoTransport) {}
   EdgePicoTransport& transport() { return _picoTransport; }
+  // Over-the-air updates are not supported on the Pico W / Pico 2 W yet: "ota" is not announced, so the platform
+  // never offers an update. Kept so one sketch builds for every board.
+  bool enableOta(const char*, const char*, uint32_t) { return false; }
   // Logs from the protocol core and from the adapter (clock source, NTP fallback).
   void setLogger(void (*log)(const char* line)) {
     EdgeClient::setLogger(log);

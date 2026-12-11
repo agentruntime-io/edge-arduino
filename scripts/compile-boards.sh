@@ -15,6 +15,7 @@ FILTER="${1:-}"
 BOARDS=(
   "esp32:esp32:esp32|examples/RelayButton"
   "esp32:esp32:esp32|examples/ProvisionedRelay"
+  "esp32:esp32:esp32|examples/OtaRelay"
   "rp2040:rp2040:rpipicow|examples/PicoWRelayButton"
   "rp2040:rp2040:rpipico2w|examples/PicoWRelayButton"
   "rp2040:rp2040:rpipico2w:arch=riscv|examples/PicoWRelayButton"

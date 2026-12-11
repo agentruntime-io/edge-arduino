@@ -6,6 +6,8 @@
 // After every welcome it reports its state and presses the button once; it applies a desired relay state; after the
 // first welcome it also sends a burst of 100 events (the core lets 50 through, then 10 per second). It exits after a "revoked" close, or after
 // --seconds.
+// With --ota DIR it runs the over-the-air checks instead (conformance server -ota): it trusts the published test key
+// "a", keeps its "flash" and "NVS" in DIR, and on a restart builds a new client from DIR, like a board booting.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,14 +17,60 @@
 #include <thread>
 
 #include "HostHttpClient.h"
+#include "HostOtaPlatform.h"
 #include "HostWsTransport.h"
 #include "edge/EdgeClient.h"
+#include "edge/EdgeOta.h"
+
+// The published TEST key "a" of test/vectors/ota_vectors.json (the conformance server signs with it).
+static const char kTestSigningKey[] = "-----BEGIN PUBLIC KEY-----\n"
+                                      "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE6J65EiIB6hMEzBRDIUSjDDYZKq1n\n"
+                                      "aMMCSf1wxJR7R4jhvyibrHJ2YpWyn1R0xFH/9Yz2til98xgycuPF4rKjhA==\n"
+                                      "-----END PUBLIC KEY-----\n";
+
+// Boots from `dir` until no restart is asked for; each boot is a fresh client, like a board after esp_restart().
+static int runOta(const std::string& dir, const std::string& host, int port, const std::string& key, int seconds) {
+  auto start = std::chrono::steady_clock::now();
+  for (int boot = 1;; ++boot) {
+    HostOtaPlatform platform(dir);
+    // The firmware version of the running "image": the manifest's version once an update booted it.
+    std::string fw = "host-demo-1.0", rec;
+    if (platform.load("pending", rec)) {
+      JsonDocument d;
+      if (!deserializeJson(d, rec) && platform.runningSlot() == (d["slot"] | "")) fw = d["version"] | "host-demo-1.0";
+    }
+    printf("[client] boot %d from slot %s, fw %s\n", boot, platform.runningSlot().c_str(), fw.c_str());
+    HostWsTransport transport;
+    EdgeClient edge(transport);
+    edge.setFirmwareVersion(fw.c_str());
+    edge.setLogger([](const char* line) { printf("[client] %s\n", line); });
+    edge.onStatus([](EdgeStatus s, const char* d) { printf("[client] status %s %s\n", edgeStatusName(s), d); });
+    edge.device("relay1", "Living room switch").event("button_pressed");
+    if (!edge.enableOta("pump-ctl", kTestSigningKey, 1, platform)) {
+      printf("[client] ota could not be enabled\n");
+      return 1;
+    }
+    edge.begin(key.c_str(), host.c_str(), (uint16_t)port);
+    while (!edge.stopped() && !platform.restartRequested) {
+      edge.loop();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      if (std::chrono::steady_clock::now() - start > std::chrono::seconds(seconds)) {
+        printf("[client] stopped: time limit\n");
+        return 0;
+      }
+    }
+    if (!platform.restartRequested) return 0;
+    printf("[client] restarting\n");
+    edge.end();
+  }
+}
 
 int main(int argc, char** argv) {
   std::string host = "127.0.0.1", key = "are_ep_conformance_localtest";
   std::string provisionKey, hardwareId = "AA:BB:CC:DD:EE:01", keyFile = "build/edge.key";
   int port = 8787, seconds = 4000;
   bool burst = true;
+  std::string otaDir;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--host" && i + 1 < argc) host = argv[++i];
@@ -33,7 +81,9 @@ int main(int argc, char** argv) {
     else if (a == "--provision" && i + 1 < argc) provisionKey = argv[++i];
     else if (a == "--hardware-id" && i + 1 < argc) hardwareId = argv[++i];
     else if (a == "--key-file" && i + 1 < argc) keyFile = argv[++i];
+    else if (a == "--ota" && i + 1 < argc) otaDir = argv[++i];
   }
+  if (!otaDir.empty()) return runOta(otaDir, host, port, key, seconds);
 
   HostWsTransport transport;
   EdgeClient edge(transport);
