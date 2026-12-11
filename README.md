@@ -123,6 +123,23 @@ used again on that board.
 - Other boards: `EdgeClient::beginProvisioned(provisioningKey, hardwareId, store, http)` with your own `EdgeKeyStore`
   (flash, EEPROM, file) and `EdgeHttpClient` (one HTTPS POST).
 
+## Automatic key rotation
+
+With a key store (every `beginProvisioned()` board, or `edge.useKeyStore(store)` before `edge.begin(key)`), the client
+announces `rekey` in its `hello` and the platform rotates the endpoint key on the workspace's schedule (every 90 days
+by default) with no downtime:
+
+1. The platform sends a new key on the live connection. The library writes it to the store's **next** slot (committed)
+   and answers `rekey_ack`. A key that cannot be stored is not acked: the old key keeps working.
+2. The platform closes with reason `rekey`; the board reconnects **at once** with the new key.
+3. After the first `welcome` with the new key, the library makes it the **current** key and empties the next slot
+   (`EdgeStatus::KeyRotated`). The platform has stopped the old key.
+
+At boot the next slot is tried first; if the platform refuses it (`401`, it discarded a key the board never confirmed),
+the current key is used at once. A power cut at any step leaves the board with a key that works. A compiled-in key
+given to `begin()` stays the last fallback; stored keys of another endpoint are ignored. Without a key store nothing
+rotates by itself: the Console lists the endpoint for manual rotation ("Rotate now", then flash the new key).
+
 **Hardening.** NVS is plain flash: anyone holding the board can read the endpoint key out. For production fleets turn
 on ESP32 flash encryption with NVS encryption, and use the provisioning key's hardware-id allowlist or `admin` mode for
 sensitive fleets. A stolen board is handled by revoking its endpoint.
@@ -145,6 +162,7 @@ sensitive fleets. A stolen board is handled by revoking its endpoint.
 | `edge.beginProvisioned(provisioningKey, host, port)` (ESP32) | Use the key stored in NVS, else trade the provisioning key for one once (see above) |
 | `edge.forgetStoredKey()`, `edge.hasKey()`, `edge.enrollmentPending()` | Provisioning state |
 | `edge.setKey(key)`, `edge.setFirmwareVersion(fw)`, `edge.end()` | With a key store, `setKey()` also stores the key |
+| `edge.useKeyStore(store)` (before `begin(key)`), `edge.rotatesKeys()` | Automatic key rotation for a compiled-in key (see above) |
 | `edge.transport().useTls(false)`, `edge.transport().setCACert(pem)` | Adapter options, ESP32 and Pico (plain `ws://` only for the local test server) |
 | `edge.transport().setNtpServers(a, b)`, `setNtpTimeoutMs(ms)`, `clockSource()` | Pico adapter: clock before TLS (`clockSourceName()` gives `ntp`, `build_time`, `already_set`) |
 

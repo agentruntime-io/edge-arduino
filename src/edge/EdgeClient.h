@@ -58,6 +58,7 @@ static const size_t kMaxQueuedCommands = 16;
 static const uint32_t kProvisionRefusedRetryMs = 300000;
 static const uint32_t kProvisionRateLimitedMs = 60000;
 static const size_t kMaxHardwareIdBytes = 64;
+static const size_t kMaxKeyBytes = 256;  // an endpoint key (are_<endpoint id>_<64 hex>) and room to spare
 
 // Reconnect delay before attempt n+1 after n consecutive failures (n >= 0): a random value in [cap/2, cap] with
 // cap = min(60 s, 2^(n+1) s). So 1-2 s, 2-4 s, 4-8 s, 8-16 s, 16-32 s, then 30-60 s. `random` is any 32-bit value.
@@ -81,7 +82,8 @@ enum class EdgeStatus {
   Provisioning,         // asking for this board's own key with the provisioning key (beginProvisioned)
   Provisioned,          // got the key and stored it (detail: endpoint id); connecting next
   ProvisioningRefused,  // the provisioning key was refused (detail: code, for example already_provisioned); retried slowly
-  EnrollmentPending,    // provisioned in "admin" mode: waiting until an admin approves the board; retried with backoff
+  EnrollmentPending,    // waiting until an admin approves the board (HTTP 403 enrollment_pending); retried with backoff
+  KeyRotated,           // the platform rotated the endpoint key: the new key is stored and in use (no key in detail)
 };
 
 const char* edgeStatusName(EdgeStatus s);
@@ -178,6 +180,10 @@ class EdgeClient {
   bool beginProvisioned(const char* provisioningKey, const char* hardwareId, EdgeKeyStore& store, EdgeHttpClient& http,
                         const char* host = "router.agentruntime.io", uint16_t port = 443,
                         const char* path = "/v1/edge/connect", const char* provisionPath = "/v1/edge/provision");
+  // Keep the key in `store` for a board started with begin(key): automated key rotation needs somewhere to write the
+  // new key (Phase 5). Call before begin(). A stored key of the same endpoint is used before the compiled-in one,
+  // which stays the last fallback. beginProvisioned() always has a store. `store` must outlive the client.
+  void useKeyStore(EdgeKeyStore& store) { _store = &store; }
   // Forget the stored keys (factory reset). The next beginProvisioned() provisions again; the platform answers
   // already_provisioned until an admin allows re-provisioning of this board.
   bool forgetStoredKey();
@@ -186,8 +192,9 @@ class EdgeClient {
   // True after a provisioning answer said "pending", until the first welcome.
   bool enrollmentPending() const { return _enrollmentPending; }
 
-  // Change the key (for example after a rotation). Resumes after a "revoked" close only when the key differs. With a
-  // key store (beginProvisioned), the key is also stored.
+  // Change the key (for example after "Rotate now" in the Console). Resumes after a "revoked" close only when the
+  // key differs. With a key store, the key is also stored. Keys the platform rotates automatically need no call:
+  // with a key store the client announces "rekey" and stores, switches and confirms new keys itself.
   void setKey(const char* key);
   void setFirmwareVersion(const char* fw) { _fw = fw ? fw : ""; }
 
@@ -218,6 +225,8 @@ class EdgeClient {
   uint8_t failures() const { return _failures; }
   // Rechecked command ids answered from the dedup window since begin().
   uint32_t rechecksAnswered() const { return _rechecksAnswered; }
+  // True when this client announces "rekey" (it has a key store).
+  bool rotatesKeys() const { return _store != nullptr; }
   size_t eventTokens();
 
  private:
@@ -236,6 +245,10 @@ class EdgeClient {
   void applyDesired();
   void answerRecheck(JsonArrayConst ids);
   void startAttempt();
+  void loadKeyCandidates(const std::string& compiled);
+  bool nextKeyCandidate();
+  bool handleRekey(JsonDocument& d);
+  void confirmKeyInUse();
   void provisionAttempt();
   void waitBeforeProvisioning(uint32_t minMs, uint32_t capMs);
   void scheduleRetry();
@@ -271,6 +284,12 @@ class EdgeClient {
   std::string _provisioningKey, _hardwareId, _provisionPath;
   bool _needProvision = false;      // no endpoint key yet: the next attempt provisions instead of connecting
   bool _enrollmentPending = false;  // provisioned as "pending": refused connects mean "not approved yet"
+  // Key rotation (Phase 5 part D). _candidates are the keys to try, best first: the stored next key, the stored
+  // current key, the key given to begin(); a 401 moves to the next one at once. _rekeyReconnect: the server closed
+  // with reason "rekey" after we stored a new key: reconnect at once.
+  std::vector<std::string> _candidates;
+  size_t _candidate = 0;
+  bool _rekeyReconnect = false;
   std::function<void(EdgeStatus, const char*)> _onStatus;
   void (*_log)(const char*) = nullptr;
 };

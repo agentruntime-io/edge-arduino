@@ -1044,6 +1044,217 @@ TEST(memory_key_store_slots) {
   CHECK(s.load(EdgeKeyStore::Current, k) && k == "are_a");
 }
 
+// ---- Key rotation (Phase 5 part D) -------------------------------------------------------------------------------
+
+static const char* kWelcomeProv = R"({"v":1,"type":"welcome","endpoint_id":"ep_prov","accepted":{"relay1":[]},"pending":{}})";
+static const char* kNewKey = "are_ep_prov_rotated";
+
+// Boot a provisioned board whose store already holds are_ep_prov_secret, connect and get the welcome.
+struct RotRig : ProvRig {
+  explicit RotRig(EdgeMemoryKeyStore* shared = nullptr) {
+    if (shared) store = *shared;
+  }
+  void up() {
+    begin();
+    c.loop();  // connect
+    t.open();
+    c.loop();  // hello
+    t.recv(kWelcomeProv);
+    c.loop();
+  }
+  std::string slot(EdgeKeyStore::Slot s) {
+    std::string k;
+    return store.load(s, k) ? k : "";
+  }
+  void rekey(const char* id = "rk_1", const char* key = kNewKey) {
+    t.sent.clear();
+    t.recv(std::string(R"({"v":1,"type":"rekey","id":")") + id + R"(","key":")" + key + R"("})");
+  }
+};
+
+TEST(hello_announces_rekey_only_with_a_key_store) {
+  RotRig r;
+  r.store.save(EdgeKeyStore::Current, "are_ep_prov_secret");
+  r.begin();
+  r.c.loop();
+  r.t.open();
+  r.c.loop();
+  JsonDocument h = parse(r.t.sent[0]);
+  CHECK_EQ(std::string(h["device"]["hardware_id"].as<const char*>()), std::string("AA:BB:CC:DD:EE:01"));
+  CHECK(std::string(h["device"]["lib"].as<const char*>()).rfind("edge-arduino/", 0) == 0);
+  CHECK_EQ(std::string(h["device"]["features"][0].as<const char*>()), std::string("rekey"));
+  CHECK(r.c.rotatesKeys());
+  Rig plain;  // begin(key) without a store
+  plain.c.loop();
+  plain.t.open();
+  plain.c.loop();
+  JsonDocument p = parse(plain.t.sent[0]);
+  CHECK_EQ(p["device"]["features"].size(), (size_t)0);
+  CHECK(!plain.c.rotatesKeys());
+}
+
+TEST(rekey_stores_next_acks_and_reconnects_at_once_with_the_new_key) {
+  RotRig r;
+  r.store.save(EdgeKeyStore::Current, "are_ep_prov_secret");
+  r.up();
+  CHECK(r.c.ready());
+  r.rekey();
+  CHECK_EQ(r.slot(EdgeKeyStore::Next), std::string(kNewKey));
+  CHECK_EQ(r.slot(EdgeKeyStore::Current), std::string("are_ep_prov_secret"));
+  JsonDocument a = parse(r.t.last());
+  CHECK_EQ(std::string(a["type"].as<const char*>()), std::string("rekey_ack"));
+  CHECK_EQ(std::string(a["id"].as<const char*>()), std::string("rk_1"));
+  CHECK(r.t.last().find(kNewKey) == std::string::npos);  // the key never goes back
+  r.t.recv(R"({"v":1,"type":"close","reason":"rekey"})");
+  CHECK_EQ(r.c.retryDelayMs(), 0u);  // no 30 s wait, no backoff
+  r.c.loop();
+  CHECK_EQ(r.t.connectCalls, 2);
+  CHECK_EQ(r.t.auth, std::string("Bearer ") + kNewKey);
+  r.t.open();
+  r.c.loop();
+  r.statuses.clear();
+  r.t.recv(kWelcomeProv);
+  r.c.loop();
+  // Confirmed: the new key is current, the next slot is empty.
+  CHECK_EQ(r.slot(EdgeKeyStore::Current), std::string(kNewKey));
+  CHECK_EQ(r.slot(EdgeKeyStore::Next), std::string(""));
+  CHECK(r.saw("key_rotated:"));
+}
+
+TEST(rekey_not_stored_is_not_acked) {
+  RotRig r;
+  r.store.save(EdgeKeyStore::Current, "are_ep_prov_secret");
+  r.up();
+  r.store.failSaves = true;
+  r.rekey();
+  CHECK_EQ(r.t.sent.size(), (size_t)0);
+  CHECK_EQ(r.slot(EdgeKeyStore::Next), std::string(""));
+  r.store.failSaves = false;
+  // Not a key of this endpoint, the same key, or no id: ignored.
+  r.rekey("rk_2", "are_ep_other_x");
+  r.rekey("rk_3", "are_ep_prov_secret");
+  r.rekey("", kNewKey);
+  CHECK_EQ(r.t.sent.size(), (size_t)0);
+  CHECK_EQ(r.slot(EdgeKeyStore::Next), std::string(""));
+  // A close "rekey" without a stored key is an ordinary close (backoff).
+  r.t.recv(R"({"v":1,"type":"close","reason":"rekey"})");
+  CHECK(r.c.retryDelayMs() >= 1000);
+}
+
+TEST(power_loss_between_next_write_and_ack_still_connects) {
+  EdgeMemoryKeyStore nvs;
+  nvs.save(EdgeKeyStore::Current, "are_ep_prov_secret");
+  {
+    RotRig r(&nvs);
+    r.up();
+    r.store.failSaves = false;
+    // The next key is written, then power is lost before the ack leaves the board.
+    r.store.save(EdgeKeyStore::Next, kNewKey);
+    nvs = r.store;
+  }
+  // Boot 2, case A: the platform kept the new key (it promotes it on first use).
+  {
+    RotRig r(&nvs);
+    r.begin();
+    r.c.loop();
+    CHECK_EQ(r.t.auth, std::string("Bearer ") + kNewKey);  // next slot first
+    r.t.open();
+    r.c.loop();
+    r.t.recv(kWelcomeProv);
+    r.c.loop();
+    CHECK(r.c.ready());
+    CHECK_EQ(r.slot(EdgeKeyStore::Current), std::string(kNewKey));
+    CHECK_EQ(r.slot(EdgeKeyStore::Next), std::string(""));
+  }
+  // Boot 2, case B: the platform discarded the new key: 401, then the current key at once.
+  {
+    EdgeMemoryKeyStore nvs2;
+    nvs2.save(EdgeKeyStore::Current, "are_ep_prov_secret");
+    nvs2.save(EdgeKeyStore::Next, kNewKey);
+    RotRig r(&nvs2);
+    r.begin();
+    r.c.loop();
+    CHECK_EQ(r.t.auth, std::string("Bearer ") + kNewKey);
+    r.t.refuse(401);
+    CHECK_EQ(r.c.retryDelayMs(), 0u);
+    CHECK_EQ(r.slot(EdgeKeyStore::Next), std::string(""));  // the refused next key is gone
+    r.c.loop();
+    CHECK_EQ(r.t.connectCalls, 2);
+    CHECK_EQ(r.t.auth, std::string("Bearer are_ep_prov_secret"));
+    r.t.open();
+    r.c.loop();
+    r.t.recv(kWelcomeProv);
+    r.c.loop();
+    CHECK(r.c.ready());
+    CHECK_EQ(r.slot(EdgeKeyStore::Current), std::string("are_ep_prov_secret"));
+    // Both keys refused: the ordinary 401 backoff.
+    r.t.drop();
+    r.t.now += r.c.retryDelayMs();
+    r.c.loop();
+    r.t.refuse(401);
+    CHECK(r.saw("unauthorized:401"));
+    CHECK(r.c.retryDelayMs() >= 1000);
+  }
+  // Power lost between the two promotion writes: the new key is in both slots; it is used and cleaned up.
+  {
+    EdgeMemoryKeyStore nvs3;
+    nvs3.save(EdgeKeyStore::Current, kNewKey);
+    nvs3.save(EdgeKeyStore::Next, kNewKey);
+    RotRig r(&nvs3);
+    r.up();
+    CHECK(r.c.ready());
+    CHECK_EQ(r.slot(EdgeKeyStore::Next), std::string(""));
+    CHECK(!r.saw("key_rotated:"));
+  }
+}
+
+TEST(compiled_key_with_a_key_store_rotates_and_falls_back) {
+  EdgeMemoryKeyStore nvs;
+  FakeTransport t;
+  EdgeClient c{t};
+  c.device("relay1").event("tick");
+  c.useKeyStore(nvs);
+  c.begin("are_ep_test_secret", "router.test");
+  c.loop();
+  CHECK_EQ(t.auth, std::string("Bearer are_ep_test_secret"));
+  t.open();
+  c.loop();
+  t.recv(R"({"v":1,"type":"welcome","endpoint_id":"ep_test","accepted":{"relay1":[]},"pending":{}})");
+  c.loop();
+  std::string k;
+  CHECK(nvs.load(EdgeKeyStore::Current, k) && k == "are_ep_test_secret");
+  t.recv(R"({"v":1,"type":"rekey","id":"rk_9","key":"are_ep_test_new"})");
+  t.recv(R"({"v":1,"type":"close","reason":"rekey"})");
+  c.loop();
+  CHECK_EQ(t.auth, std::string("Bearer are_ep_test_new"));
+  // Reboot with the same compiled key: the stored new key wins, the compiled one stays the last fallback.
+  FakeTransport t2;
+  EdgeClient c2{t2};
+  c2.device("relay1").event("tick");
+  c2.useKeyStore(nvs);
+  c2.begin("are_ep_test_secret", "router.test");
+  c2.loop();
+  CHECK_EQ(t2.auth, std::string("Bearer are_ep_test_new"));
+  // A sketch flashed for another endpoint ignores the stored keys of the old one.
+  FakeTransport t3;
+  EdgeClient c3{t3};
+  c3.device("relay1").event("tick");
+  c3.useKeyStore(nvs);
+  c3.begin("are_ep_other_k", "router.test");
+  c3.loop();
+  CHECK_EQ(t3.auth, std::string("Bearer are_ep_other_k"));
+}
+
+TEST(connect_403_is_enrollment_pending_after_a_restart) {
+  RotRig r;
+  r.store.save(EdgeKeyStore::Current, "are_ep_prov_secret");
+  r.begin();
+  r.c.loop();
+  r.t.refuse(403);
+  CHECK(r.saw("enrollment_pending:403"));
+  CHECK(r.c.enrollmentPending());
+}
+
 int main() {
   for (auto& t : tests()) {
     g_test = t.name;
