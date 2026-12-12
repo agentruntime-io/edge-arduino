@@ -488,6 +488,9 @@ void EdgeClient::removeRecord(size_t i, bool erase) {
 void EdgeClient::noteDropped(const Record& rec, uint8_t reason) {
   ++_droppedTotal;
   if (rec.kind != RecEvent || !rec.thisBoot || rec.boot != _boot) return;
+  // rec is an element of _records in every caller: a new report's push_back can move it, so read it before.
+  const uint32_t hseq = rec.hseq;
+  const bool persistentEvent = rec.persistentEvent;
   Record* rep = nullptr;
   for (Record& r : _records)
     if (r.kind == RecDropped && !r.frozen && !r.sent && r.reason == reason && r.gen == rec.gen && r.resource == rec.resource &&
@@ -507,13 +510,13 @@ void EdgeClient::noteDropped(const Record& rec, uint8_t reason) {
     _records.push_back(n);
     rep = &_records.back();
   }
-  if (!rep->ranges.empty() && rep->ranges.back().last + 1 == rec.hseq) {
-    rep->ranges.back().last = rec.hseq;
+  if (!rep->ranges.empty() && rep->ranges.back().last + 1 == hseq) {
+    rep->ranges.back().last = hseq;
   } else {
-    rep->ranges.push_back(Range{rec.hseq, rec.hseq});
+    rep->ranges.push_back(Range{hseq, hseq});
   }
   ++rep->count;
-  if (rec.persistentEvent) rep->persistentEvent = true;
+  if (persistentEvent) rep->persistentEvent = true;
   rep->dirty = true;
 }
 

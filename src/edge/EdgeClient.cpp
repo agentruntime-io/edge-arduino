@@ -7,7 +7,7 @@
 #include <string.h>
 
 #ifndef EDGE_ARDUINO_VERSION
-#define EDGE_ARDUINO_VERSION "0.1.1"
+#define EDGE_ARDUINO_VERSION "0.2.0"
 #endif
 
 namespace EdgeProtocol {
@@ -1009,7 +1009,19 @@ void EdgeClient::handleText(const char* data, size_t len) {
     log("frame is not JSON; ignored");
     return;
   }
-  if (d["v"].as<int>() != kProtocolVersion) return;
+  if (d["v"].as<int>() != kProtocolVersion) {
+    // A router on another protocol version refuses in its own version (for example unsupported_version after a
+    // protocol change). Nothing else in such a frame can be trusted, but its error says why the connection ends.
+    const char* type = d["type"].as<const char*>();
+    if (type && !strcmp(type, "error")) {
+      const char* code = d["code"].as<const char*>();
+      const char* message = d["message"].as<const char*>();
+      log("server error %s (protocol v%d, this library speaks v%d): %s", code ? code : "?", d["v"].as<int>(),
+          kProtocolVersion, message ? message : "");
+      status(EdgeStatus::ServerError, code ? code : "");
+    }
+    return;
+  }
   _lastRx = now;
   const char* type = d["type"].as<const char*>();
   if (!type) return;

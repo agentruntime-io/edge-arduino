@@ -1,0 +1,6 @@
+# Keep LF in the repository whatever the contributor's editor or OS uses: the scripts must run on macOS and Linux.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.zip binary
+*.bin binary

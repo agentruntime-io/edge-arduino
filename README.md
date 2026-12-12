@@ -4,13 +4,14 @@ Connect a board to [AgentRuntime](https://agentruntime.io). Workflows and agents
 workflows, and its last reported state is kept. The board keeps one outbound TLS WebSocket to the platform: no
 tunnel, no broker, no inbound port.
 
-**Status:** `main` speaks **protocol version 2** (the Edge reliability release: a persistent command journal, an
-acknowledged event outbox, session epochs). It is not released yet: the last release, 0.1.1, speaks version 1, and
-the platform moves to version 2 in one step, so build from `main` only against a router that runs version 2 (or the
-conformance server here). Compiled for Arduino-ESP32 core 4.0.0 (ESP32) and Arduino-Pico core 6.5.0 (Raspberry Pi
-Pico W, Pico 2 W). The protocol core passes its host tests, the ten checks of the conformance server and the
-reliability checks RC1-RC10 on the desktop, over WebSocket and MQTT. Version 0.1.x ran against production
-`router.agentruntime.io` in Wokwi and in Espressif QEMU; version 2 has not run on a board or an emulator yet.
+**Status:** 0.2.0 speaks **protocol version 2** (the Edge reliability release: a persistent command journal, an
+acknowledged event outbox, session epochs). `router.agentruntime.io` runs version 2 since 2026-12-12 and refuses
+0.1.x boards with `unsupported_version`, so update every board (see "Upgrading from 0.1.x"). Compiled for
+Arduino-ESP32 core 4.0.0 (ESP32) and Arduino-Pico core 6.5.0 (Raspberry Pi Pico W, Pico 2 W). The protocol core
+passes its host tests, the ten checks of the conformance server and the reliability checks RC1-RC10 on the desktop,
+over WebSocket and MQTT. On ESP32, 0.2.0 ran against production in Espressif QEMU (Arduino-ESP32 core 3.3.12): it
+connected, a button event started a workflow, and the workflow's commands reached the board. Not yet run on physical
+hardware.
 
 Documentation: [Devices overview](https://docs.agentruntime.io/devices/overview),
 [Arduino library](https://docs.agentruntime.io/devices/arduino-library),
@@ -18,7 +19,7 @@ Documentation: [Devices overview](https://docs.agentruntime.io/devices/overview)
 
 | Board | Adapter | State |
 |---|---|---|
-| ESP32 (Arduino-ESP32 core 4.0.0; also run with 3.3.12) | `EdgeEsp32Transport` (WiFiClientSecure + arduinoWebSockets) | Protocol v2 compiles with core 4.0.0 (`esp32:esp32:esp32`): `examples/RelayButton` 1,258,016 bytes flash (96% of the default 1.25 MB app partition), 51,660 bytes static RAM; `ReliableDispenser` 1,259,320 / 51,692; `ProvisionedRelay` 1,294,984 (98%) / 53,060. `OtaRelay` (1.32 MB) needs the "Minimal SPIFFS" partition scheme. 0.1.x ran against production in Wokwi and Espressif QEMU (core 3.3.12); v2 has not run on a board or emulator yet |
+| ESP32 (Arduino-ESP32 core 4.0.0; also run with 3.3.12) | `EdgeEsp32Transport` (WiFiClientSecure + arduinoWebSockets) | Protocol v2 compiles with core 4.0.0 (`esp32:esp32:esp32`): `examples/RelayButton` 1,258,016 bytes flash (96% of the default 1.25 MB app partition), 51,660 bytes static RAM; `ReliableDispenser` 1,259,320 / 51,692; `ProvisionedRelay` 1,294,984 (98%) / 53,060. `OtaRelay` (1.32 MB) needs the "Minimal SPIFFS" partition scheme. 0.2.0 ran against production in Espressif QEMU (core 3.3.12); not yet run on a physical board |
 | ESP32 over MQTT (same core) | `EdgeEsp32MqttTransport` (ESP-IDF esp-mqtt, MQTT over secure WebSocket) | `examples/MqttSleepySensor` compiles (`esp32:esp32:esp32`): 1,206,316 bytes flash, 51,604 bytes static RAM. Passes the conformance checklist and the reliability checks over MQTT with the host client (`MQTT=1 scripts/run-conformance.sh`); not yet run on a board, and MQTT is not yet switched on at `router.agentruntime.io` |
 | Raspberry Pi Pico W (RP2040; Arduino-Pico core 6.5.0, other versions untested) | `EdgePicoTransport` (BearSSL WiFiClientSecure + arduinoWebSockets) | Compiled, not yet run on hardware. `examples/PicoWRelayButton` (with the LittleFS store) compiles (`rp2040:rp2040:rpipicow`): 558,180 bytes flash, 73,804 bytes static RAM |
 | Raspberry Pi Pico 2 W (RP2350, Arm; Arduino-Pico core 6.5.0) | `EdgePicoTransport` | Compiled, not yet run on hardware. `rp2040:rp2040:rpipico2w`: 538,676 bytes flash, 76,304 bytes static RAM. RISC-V mode (`arch=riscv`): 599,360 bytes flash, 91,812 bytes static RAM, compile check only |
@@ -29,8 +30,8 @@ Documentation: [Devices overview](https://docs.agentruntime.io/devices/overview)
 1. Install the library: search for **AgentRuntimeEdge** in the Arduino Library Manager, which also installs its
    dependencies **ArduinoJson** 7 and **WebSockets** (Markus Sattler, 2.4 or newer). With arduino-cli:
    `arduino-cli lib install AgentRuntimeEdge`. In Wokwi, add `AgentRuntimeEdge` to `libraries.txt`. Without the Library
-   Manager, download `AgentRuntimeEdge-0.1.1.zip` from the
-   [GitHub release](https://github.com/agentruntime-io/edge-arduino/releases/tag/v0.1.1) and choose
+   Manager, download `AgentRuntimeEdge-0.2.0.zip` from the
+   [GitHub release](https://github.com/agentruntime-io/edge-arduino/releases/tag/v0.2.0) and choose
    **Sketch > Include Library > Add .ZIP Library**.
 2. In the AgentRuntime Console, open **Devices** and choose **Add endpoint**. Copy the firmware line it shows once,
    `#define EDGE_KEY "are_…"`.
@@ -73,6 +74,21 @@ void loop() {
 
 A workflow step then calls the `devices` tools: `device_command` with `set_relay {"on": true}` switches the relay and
 returns the device's answer; a device trigger on `button_pressed` starts a workflow.
+
+## Upgrading from 0.1.x
+
+Version 2 of the protocol changes what goes over the wire, and the platform speaks only version 2, so update every
+board. A 0.1.x board connects and is dropped at once; it logs only `disconnected` (0.2.0 logs the platform's
+`server error unsupported_version` in such a case). In the sketch:
+
+- `emit()` returns an `EdgeEmit` instead of a `bool`: `if (r.emit(...))` becomes `if (r.emit(...).ok())`, and
+  `edge.lastError()` after a refused `emit()` becomes the result's `.name()`.
+- Events wait in an outbox until the platform acknowledges them, also while the board is offline (0.1.x refused them
+  with `not_connected`). See "Reliability".
+- On ESP32 the journal and the persistent outbox are kept in NVS; `edge.useFileStore(LittleFS)` moves them to a file
+  system.
+- The firmware is larger: `examples/RelayButton` takes 96% of the default 1.25 MB app partition with core 4.0.0. If a
+  sketch no longer fits, pick the "Minimal SPIFFS" partition scheme.
 
 ## What the library does for you
 
