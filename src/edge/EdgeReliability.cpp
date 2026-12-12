@@ -66,15 +66,23 @@ void EdgeClient::openStore() {
 #if defined(ARDUINO_ARCH_RP2040)
     _ramRecords = 32;
     _ramBytes = 8 * 1024;
+#elif defined(ARDUINO_ARCH_ESP8266)
+    _ramRecords = 16;
+    _ramBytes = 4 * 1024;
 #else
     _ramRecords = 64;
     _ramBytes = 16 * 1024;
 #endif
   }
-  uint8_t js = _journalSlotsSet ? _journalSlotsSet : (file ? kJournalSlotsFile : kJournalSlotsNvs);
+#if defined(ARDUINO_ARCH_ESP8266)
+  const uint8_t fileJournal = kJournalSlotsFileSmall, fileOutbox = kOutboxSlotsFileSmall;
+#else
+  const uint8_t fileJournal = kJournalSlotsFile, fileOutbox = kOutboxSlotsFile;
+#endif
+  uint8_t js = _journalSlotsSet ? _journalSlotsSet : (file ? fileJournal : kJournalSlotsNvs);
   _journalSlots = std::max(kJournalMinSlots, std::min(kJournalMaxSlots, js));
   _persistSlots = _persistSlotsSet != 255 ? std::min<uint8_t>(_persistSlotsSet, EdgeDurableStore::kMaxSlots)
-                                          : (file ? kOutboxSlotsFile : kOutboxSlotsNvs);
+                                          : (file ? fileOutbox : kOutboxSlotsNvs);
   _budgetPerHour = file ? kBudgetPerHourFile : kBudgetPerHourNvs;
   _budgetBurst = file ? kBudgetBurstFile : kBudgetBurstNvs;
   _budgetMilli = persistent ? _budgetBurst * 1000 : 0;

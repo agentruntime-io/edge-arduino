@@ -5,7 +5,7 @@
 // events start workflows, and its state is kept. Protocol v2: a persistent command journal and an acknowledged event
 // outbox (README, "Reliability"). See README.md.
 //
-//   AgentRuntimeEdge edge;                    // ESP32, Pico W, Pico 2 W: TLS WebSocket adapter included
+//   AgentRuntimeEdge edge;                    // ESP32, Pico W, Pico 2 W, ESP8266: TLS WebSocket adapter included
 //   edge.begin(EDGE_KEY);                     // ESP32: or edge.beginProvisioned(PROVISIONING_KEY) for a batch
 //   auto& relay = edge.device("relay1", "Living room switch");
 //   relay.command("set_relay", schema, "undoable", handler);
@@ -148,6 +148,45 @@ class AgentRuntimeEdge : private EdgeProtocol::PicoTransportHolder,
   void setLogger(void (*log)(const char* line)) {
     EdgeClient::setLogger(log);
     _picoTransport.setLogger(log);
+  }
+};
+
+#elif defined(ARDUINO_ARCH_ESP8266)
+#include "edge/EdgeEsp8266Transport.h"
+#include "edge/EdgeFileStore.h"
+
+namespace EdgeProtocol {
+struct Esp8266TransportHolder {
+  EdgeEsp8266Transport _esp8266Transport;
+};
+struct Esp8266StoreHolder {
+  EdgeFileStore* _fileStore = nullptr;
+  ~Esp8266StoreHolder() { delete _fileStore; }
+};
+}  // namespace EdgeProtocol
+
+// EdgeClient with the ESP8266 adapter built in (NodeMCU, Wemos D1 mini; ESP8266 Arduino core 3.1). The holder base is
+// constructed first, so the transport exists before the client stores a reference to it.
+class AgentRuntimeEdge : private EdgeProtocol::Esp8266TransportHolder,
+                         private EdgeProtocol::Esp8266StoreHolder,
+                         public EdgeClient {
+ public:
+  AgentRuntimeEdge() : EdgeClient(_esp8266Transport) {}
+  EdgeEsp8266Transport& transport() { return _esp8266Transport; }
+  // The journal and the persistent outbox need a file system: LittleFS.begin(); edge.useFileStore(LittleFS); then
+  // begin() (the 4 MB boards' default Flash Size has a 2 MB FS). Without one, commands that need the journal are
+  // unavailable (unless an admin accepts a weaker guarantee) and events stay in RAM.
+  void useFileStore(fs::FS& fs, const char* dir = "/edge") {
+    if (!_fileStore) _fileStore = new EdgeFileStore(fs, dir);
+    useStore(*_fileStore);
+  }
+  // Over-the-air updates and MQTT are ESP32 only: "ota" is not announced, so the platform never offers an update.
+  // Kept so one sketch builds for every board.
+  bool enableOta(const char*, const char*, uint32_t) { return false; }
+  // Logs from the protocol core and from the adapter (clock source, NTP fallback).
+  void setLogger(void (*log)(const char* line)) {
+    EdgeClient::setLogger(log);
+    _esp8266Transport.setLogger(log);
   }
 };
 #endif

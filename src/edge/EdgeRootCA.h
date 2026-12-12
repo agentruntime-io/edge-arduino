@@ -3,10 +3,19 @@
 //
 // Observed 2026-12-10: router.agentruntime.io serves *.agentruntime.io <- Amazon RSA 2048 M04 <- Amazon Root CA 1
 // (Amazon Root CA 1 is also cross-signed by Starfield Services Root Certificate Authority - G2). Both roots are
-// pinned so either path verifies. Call EdgeEsp32Transport::setCACert() if the platform's chain changes.
+// pinned so either path verifies. Call the adapter's setCACert() if the platform's chain changes.
 #pragma once
 
-static const char EDGE_ROOT_CA_PEM[] =
+#if defined(ARDUINO_ARCH_ESP8266)
+// On ESP8266 constants are copied to RAM unless marked PROGMEM; the adapter copies this to the heap only while it
+// parses the trust anchors (EdgeEsp8266Transport.cpp), which saves 2.6 KB of RAM for the whole run.
+#include <pgmspace.h>
+#define EDGE_ROOT_CA_ATTR PROGMEM
+#else
+#define EDGE_ROOT_CA_ATTR
+#endif
+
+static const char EDGE_ROOT_CA_PEM[] EDGE_ROOT_CA_ATTR =
     // Amazon Root CA 1
     "-----BEGIN CERTIFICATE-----\n"
     "MIIDQTCCAimgAwIBAgITBmyfz5m/jAo54vB4ikPmljZbyjANBgkqhkiG9w0BAQsF\n"

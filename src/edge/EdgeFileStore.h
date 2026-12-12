@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-#if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2040)
+#if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2040) || defined(ARDUINO_ARCH_ESP8266)
 
 #include <FS.h>
 
@@ -15,7 +15,9 @@
 //
 // Mount the file system first (LittleFS.begin()); the library never formats it. On ESP32 the default partition
 // table's "spiffs" partition (1.375 MB) holds LittleFS. On RP2040 (Pico W, Pico 2 W) pick a "Flash Size" with FS in
-// the board menu; without a file system the board has no journal (see README, "Reliability").
+// the board menu; without a file system the board has no journal (see README, "Reliability"). On ESP8266 the 4 MB
+// boards' default Flash Size (NodeMCU: "4MB (FS:2MB OTA:~1019KB)") has a 2 MB FS; there a file store gets 8 journal
+// slots and 16 persistent outbox slots by default (RAM is short, see EdgeClient::setJournalSlots).
 class EdgeFileStore : public EdgeDurableStore {
  public:
   explicit EdgeFileStore(fs::FS& fs, const char* dir = "/edge") : _fs(fs), _dir(dir ? dir : "/edge") {}

@@ -6,7 +6,7 @@ enough memory can be an Edge device.
 
 | Path | For | Effort |
 |---|---|---|
-| **Use the library** | A board the library already supports (ESP32, Raspberry Pi Pico W, Pico 2 W) | Add the library, write your commands and events |
+| **Use the library** | A board the library already supports (ESP32, Raspberry Pi Pico W, Pico 2 W, ESP8266) | Add the library, write your commands and events |
 | **Write an adapter** | An Arduino-style board the library does not support yet | Implement `EdgeTransport`; the protocol core is reused |
 | **Port the library** | Another firmware system (ESP-IDF, Zephyr, MicroPython, FreeRTOS) | Translate the protocol core; keep its behaviour identical |
 | **Build from scratch** | Any language or system | Implement the protocol in section 3 and pass the checklist in section 4 |
@@ -29,16 +29,16 @@ these paths.
 
 **Clock.** Command timeouts use relative milliseconds. With the default Arduino-ESP32 core, TLS does not check
 certificate dates, so an ESP32 needs no synced clock; production firmware may turn on date checks, and then it needs
-NTP before connecting. BearSSL (the Arduino-Pico core's TLS) checks them, so the Pico adapter sets the clock with NTP
-before its first TLS connect (10 s cap) and falls back to the firmware's build time.
+NTP before connecting. BearSSL (the TLS of the Arduino-Pico and ESP8266 cores) checks them, so the Pico and ESP8266
+adapters set the clock with NTP before their first TLS connect (10 s cap) and fall back to the firmware's build time.
 
 ## 2. The library and its adapter boundary
 
 | Part | Files | What it does | Board-specific? |
 |---|---|---|---|
 | **Protocol core** | `src/edge/EdgeClient.h/.cpp`, `src/edge/EdgeReliability.cpp` | Builds and checks the capability document, runs `hello`/`welcome` with the session epoch, answers `ping`, runs the command receive path (epoch, deadline, dedupe, replay protection, latest-wins, journal), answers rechecks, keeps the event outbox (`emit()` outcomes, budget, overflow, drop reports, replay), sends state, storage health, reconnects with backoff and jitter | No (C++17, ArduinoJson 7) |
-| **Durable store** | `src/edge/EdgeDurableStore.h` (interface, `EdgeMemoryStore`), `src/edge/EdgeNvsStore.*` (ESP32 NVS), `src/edge/EdgeFileStore.*` (LittleFS, ESP32 and RP2040) | Journal header, journal and outbox slots, two counters; every save committed before it returns | Yes, one per kind of flash |
-| **Transport adapter** | `src/edge/EdgeTransport.h` (interface), `src/edge/EdgeEsp32Transport.*`, `src/edge/EdgePicoTransport.*`, `src/edge/EdgeEsp32MqttTransport.*` (MQTT) | Opens the TLS WebSocket with the header (or the MQTT connection with the key as password), sends and receives text frames, reports connect and disconnect, gives the time in milliseconds and random numbers | Yes, one per network stack |
+| **Durable store** | `src/edge/EdgeDurableStore.h` (interface, `EdgeMemoryStore`), `src/edge/EdgeNvsStore.*` (ESP32 NVS), `src/edge/EdgeFileStore.*` (LittleFS, ESP32, RP2040 and ESP8266) | Journal header, journal and outbox slots, two counters; every save committed before it returns | Yes, one per kind of flash |
+| **Transport adapter** | `src/edge/EdgeTransport.h` (interface), `src/edge/EdgeEsp32Transport.*`, `src/edge/EdgePicoTransport.*`, `src/edge/EdgeEsp8266Transport.*`, `src/edge/EdgeEsp32MqttTransport.*` (MQTT) | Opens the TLS WebSocket with the header (or the MQTT connection with the key as password), sends and receives text frames, reports connect and disconnect, gives the time in milliseconds and random numbers | Yes, one per network stack |
 
 The interface:
 
@@ -75,7 +75,7 @@ Rules for adapters:
 - Report a refused handshake through the disconnect handler with its HTTP status (401 wrong or revoked key, 503 the
   platform could not check it), so the core can report it. Use 0 when there is no status. If the adapter can read
   the response headers, return a 503's `Retry-After` from `retryAfterMs()` (arduinoWebSockets cannot: the ESP32 and
-  Pico adapters return 0, and the core then uses its backoff).
+  Pico and ESP8266 adapters return 0, and the core then uses its backoff).
 - Deliver whole text frames (reassemble fragments). Binary frames are not used.
 - Do not reconnect on your own: the core decides when to try again.
 
@@ -98,6 +98,22 @@ records; 597 bytes out, so larger frames go out as several records. arduinoWebSo
 connects in the same call, so an adapter cannot change these sizes without patching it. Random numbers come from `rp2040.hwrand32()`. Builds for RP2040 cap frames at 16 KB
 (`EDGE_MAX_FRAME_BYTES`, see `EdgeClient.h`); the incoming limit is the WebSocket library's 15 KB, as on ESP32. The
 sketch owns Wi-Fi and must call `edge.loop()` from one core only.
+
+**ESP8266 adapter notes.** Same WebSocket library on the ESP8266 Arduino core 3.1 (BearSSL `WiFiClientSecure`), built
+like the Pico adapter: the pinned roots are parsed once into a `BearSSL::X509List` and passed to `beginSslWithCA()`,
+so arduinoWebSockets calls `setTrustAnchors()`. The list is never null, so the library's `setInsecure()` fallback (no
+CA, no fingerprint) is never reached; a root list that fails to parse makes every handshake fail. On ESP8266 constants
+live in RAM unless marked `PROGMEM`, so `EdgeRootCA.h` keeps the roots in flash there and the adapter copies them to
+the heap only while it parses them (2.6 KB saved for the whole run). The clock is set with `configTime()` (SNTP, UTC)
+before the first TLS connect, with the same 10 s cap and build-time fallback as the Pico adapter. The TLS client keeps
+the core's default buffers, 16,709 bytes in and 837 out: the router's AWS load balancer does not do the Maximum
+Fragment Length extension, so the receive buffer must hold a full 16 KB record. Random numbers come from
+`ESP.random()` (the hardware generator). ESP8266 builds cap frames at 8 KB and use smaller store defaults (8 journal
+slots, 16 persistent outbox slots, a RAM outbox of 16 records / 4 KB); about 40 KB of heap is left after Wi-Fi for TLS,
+the frames and the sketch. Over-the-air updates, MQTT and `beginProvisioned()` are ESP32 only. The sketch owns Wi-Fi
+(the example also calls `WiFi.persistent(false)` so the credentials are not rewritten to flash on every connect).
+`test/board/ReliabilityDevice` is the reliability checks' test device (RC1-RC10) as a sketch for ESP8266 and ESP32:
+a board restart replaces the host runner's process restart.
 
 ## 3. The protocol (version 2)
 
@@ -565,7 +581,7 @@ lowered. "C++" names the constant in `src/edge/EdgeClient.h` (`EdgeProtocol::`).
 | What | Value | C++ |
 |---|---|---|
 | Frame version | 2 | `kProtocolVersion` |
-| Frame size | 64 KB (RP2040 builds and MicroPython 16 KB by default; may only be lowered) | `kMaxFrameBytes` |
+| Frame size | 64 KB (RP2040 builds and MicroPython 16 KB, ESP8266 builds 8 KB by default; may only be lowered) | `kMaxFrameBytes` |
 | Capability document / each schema | 128 KB / 16 KB | `kMaxDocumentBytes`, `kMaxSchemaBytes` |
 | Resources / commands and events per resource | 32 / 32 | `kMaxResources`, `kMaxCommands`, `kMaxEvents` |
 | JSON nesting | 32 | `kJsonNestingLimit` |
@@ -584,11 +600,11 @@ lowered. "C++" names the constant in `src/edge/EdgeClient.h` (`EdgeProtocol::`).
 | Unanswered record sent again after | 30 s | `kRecordResendMs` |
 | Transient record refusal without `retry_after_ms` | 1 s | |
 | Plain state | at most 1/s per resource, latest wins, again after every welcome | `kStateIntervalMs` |
-| Journal slots | 4-64; default 8 (NVS), 16 (file store), 64 (`agentruntime connect`) | `kJournalMinSlots`, `kJournalMaxSlots`, `kJournalSlotsNvs`, `kJournalSlotsFile` |
+| Journal slots | 4-64; default 8 (NVS), 16 (file store; 8 on ESP8266), 64 (`agentruntime connect`) | `kJournalMinSlots`, `kJournalMaxSlots`, `kJournalSlotsNvs`, `kJournalSlotsFile`, `kJournalSlotsFileSmall` |
 | Journal entry / kept result | 256 bytes / 192 bytes | `kJournalEntryBytes`, `kJournalResultBytes` |
-| RAM outbox | ESP32 64 records / 16 KB; RP2040 and MicroPython 32 / 8 KB | `setOutboxCapacity()` |
+| RAM outbox | ESP32 64 records / 16 KB; RP2040 and MicroPython 32 / 8 KB; ESP8266 16 / 4 KB | `setOutboxCapacity()` |
 | Largest RAM record offline / persistent record | 1 KB / 256 bytes | `kMaxRamRecordBytes`, `kMaxPersistentRecordBytes` |
-| Persistent outbox slots | 16 (NVS), 64 (file store) | `kOutboxSlotsNvs`, `kOutboxSlotsFile` |
+| Persistent outbox slots | 16 (NVS), 64 (file store; 16 on ESP8266) | `kOutboxSlotsNvs`, `kOutboxSlotsFile`, `kOutboxSlotsFileSmall` |
 | Drop report | at most 32 ranges; persisted at most once a minute while it grows | `kMaxDropRanges`, `kDropPersistIntervalMs` |
 | Flash write budget | 60/h burst 20 (NVS); 1200/h burst 60 (file store) | `kBudgetPerHourNvs`, `kBudgetBurstNvs`, `kBudgetPerHourFile`, `kBudgetBurstFile` |
 | Writes: journal-tracked command / persistent record / drop report / verdict | 2 / 2 / 2, then 1 per rewrite / 1 | |

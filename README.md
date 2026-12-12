@@ -7,7 +7,8 @@ tunnel, no broker, no inbound port.
 **Status:** 0.2.0 speaks **protocol version 2** (the Edge reliability release: a persistent command journal, an
 acknowledged event outbox, session epochs). `router.agentruntime.io` runs version 2 since 2026-12-12 and refuses
 0.1.x boards with `unsupported_version`, so update every board (see "Upgrading from 0.1.x"). Compiled for
-Arduino-ESP32 core 4.0.0 (ESP32) and Arduino-Pico core 6.5.0 (Raspberry Pi Pico W, Pico 2 W). The protocol core
+Arduino-ESP32 core 4.0.0 (ESP32), Arduino-Pico core 6.5.0 (Raspberry Pi Pico W, Pico 2 W) and ESP8266 Arduino core
+3.1.2 (NodeMCU, Wemos D1 mini). The protocol core
 passes its host tests, the ten checks of the conformance server and the reliability checks RC1-RC10 on the desktop,
 over WebSocket and MQTT. On ESP32, 0.2.0 ran against production in Espressif QEMU (Arduino-ESP32 core 3.3.12): it
 connected, a button event started a workflow, and the workflow's commands reached the board. Not yet run on physical
@@ -23,9 +24,10 @@ Documentation: [Devices overview](https://docs.agentruntime.io/devices/overview)
 | ESP32 over MQTT (same core) | `EdgeEsp32MqttTransport` (ESP-IDF esp-mqtt, MQTT over secure WebSocket) | `examples/MqttSleepySensor` compiles (`esp32:esp32:esp32`): 1,206,316 bytes flash, 51,604 bytes static RAM. Passes the conformance checklist and the reliability checks over MQTT with the host client (`MQTT=1 scripts/run-conformance.sh`); not yet run on a board, and MQTT is not yet switched on at `router.agentruntime.io` |
 | Raspberry Pi Pico W (RP2040; Arduino-Pico core 6.5.0, other versions untested) | `EdgePicoTransport` (BearSSL WiFiClientSecure + arduinoWebSockets) | Compiled, not yet run on hardware. `examples/PicoWRelayButton` (with the LittleFS store) compiles (`rp2040:rp2040:rpipicow`): 558,180 bytes flash, 73,804 bytes static RAM |
 | Raspberry Pi Pico 2 W (RP2350, Arm; Arduino-Pico core 6.5.0) | `EdgePicoTransport` | Compiled, not yet run on hardware. `rp2040:rp2040:rpipico2w`: 538,676 bytes flash, 76,304 bytes static RAM. RISC-V mode (`arch=riscv`): 599,360 bytes flash, 91,812 bytes static RAM, compile check only |
+| ESP8266 (ESP-12E/F: NodeMCU, Wemos D1 mini; ESP8266 Arduino core 3.1.2) | `EdgeEsp8266Transport` (BearSSL WiFiClientSecure + arduinoWebSockets) | Compiled, not yet run on hardware. `examples/ESP8266RelayButton` (with the LittleFS store) compiles (`esp8266:esp8266:nodemcuv2`): 478,340 bytes code in flash, 37,552 bytes static RAM (of 80 KB). WebSocket only: no MQTT, no over-the-air updates, no `beginProvisioned()` |
 | Anything else | Write an `EdgeTransport` ([PORTING.md](PORTING.md)) | |
 
-## Quick start (ESP32, Pico W, Pico 2 W)
+## Quick start (ESP32, Pico W, Pico 2 W, ESP8266)
 
 1. Install the library: search for **AgentRuntimeEdge** in the Arduino Library Manager, which also installs its
    dependencies **ArduinoJson** 7 and **WebSockets** (Markus Sattler, 2.4 or newer). With arduino-cli:
@@ -35,13 +37,22 @@ Documentation: [Devices overview](https://docs.agentruntime.io/devices/overview)
    **Sketch > Include Library > Add .ZIP Library**.
 2. In the AgentRuntime Console, open **Devices** and choose **Add endpoint**. Copy the firmware line it shows once,
    `#define EDGE_KEY "are_…"`.
-3. Open `examples/RelayButton` (ESP32) or `examples/PicoWRelayButton` (Pico W, Pico 2 W), paste that line over its
+3. Open `examples/RelayButton` (ESP32), `examples/PicoWRelayButton` (Pico W, Pico 2 W) or
+   `examples/ESP8266RelayButton` (NodeMCU, Wemos D1 mini), paste that line over its
    `#define EDGE_KEY` line, set `WIFI_SSID` and `WIFI_PASS`, and upload it.
 
 For the Pico boards, install the Arduino-Pico core first: add
 `https://github.com/earlephilhower/arduino-pico/releases/download/global/package_rp2040_index.json` to the board
 manager URLs and install **Raspberry Pi Pico/RP2040/RP2350** 6.5.0 (`arduino-cli core install rp2040:rp2040@6.5.0`),
 then choose **Raspberry Pi Pico W** or **Raspberry Pi Pico 2W**.
+
+For ESP8266 boards, add `https://arduino.esp8266.com/stable/package_esp8266com_index.json` to the board manager URLs
+and install **esp8266** 3.1.2 (`arduino-cli core install esp8266:esp8266@3.1.2`), then choose **NodeMCU 1.0 (ESP-12E
+Module)** (also right for the LoLin NodeMCU V3) or **LOLIN(WEMOS) D1 R2 & mini**, and keep the default Flash Size
+(4 MB with a 2 MB FS: the example keeps its journal and persistent events there). NodeMCU boards with a CH340 USB chip
+need its driver on Windows and older macOS. The ESP8266 has about 80 KB of RAM: a sketch gets about 40 KB of heap
+after Wi-Fi, and the TLS connection to the platform takes about half of that (BearSSL needs a 16 KB receive buffer
+because the platform's load balancer does not negotiate smaller TLS records). Keep commands, events and schemas small.
 
 ```cpp
 #include <WiFi.h>
@@ -106,7 +117,7 @@ board. A 0.1.x board connects and is dropped at once; it logs only `disconnected
   connection with `revoked`, it stops until you call `setKey()` with a different key.
 - Verifies the server certificate against pinned roots (`src/edge/EdgeRootCA.h`). Command expiry uses relative
   milliseconds, so no clock is needed for it. On ESP32 no NTP is needed either: the default Arduino-ESP32 TLS does not
-  check certificate dates. On the Pico boards BearSSL does check them, so before the first TLS connect the adapter
+  check certificate dates. On the Pico boards and ESP8266 BearSSL does check them, so before the first TLS connect the adapter
   starts NTP (`pool.ntp.org`, `time.nist.gov`) and waits up to 10 s without blocking `loop()`; if no answer comes it
   sets the clock to the firmware's build time and logs that.
 
@@ -139,9 +150,10 @@ r.command("dispense", schema, "final", handler, "Dispense one item", o);
 **The journal and the store.** The journal (8 slots in NVS on ESP32, 16 with a file store) and the persistent
 outbox live in an `EdgeDurableStore`. `AgentRuntimeEdge` on ESP32 uses NVS by default. With LittleFS mounted you can
 use it instead (more slots, 20 times the flash write budget): `LittleFS.begin(); edge.useFileStore(LittleFS);`. The
-Pico W and Pico 2 W have no store until you call `useFileStore()` with a Flash Size that has an FS partition; without
-one, journal-tracked commands are unavailable (the Console shows "journal required"; an admin may accept a weaker
-guarantee) and events stay in RAM. `edge.setJournalSlots(4…64)` and `edge.setOutboxCapacity(ramRecords, ramBytes,
+Pico W, Pico 2 W and ESP8266 have no store until you call `useFileStore()` with a Flash Size that has an FS partition;
+without one, journal-tracked commands are unavailable (the Console shows "journal required"; an admin may accept a
+weaker guarantee) and events stay in RAM. On ESP8266 a file store gets 8 journal slots and 16 persistent outbox slots,
+and the RAM outbox 16 records / 4 KB (ESP32 64 / 16 KB, RP2040 32 / 8 KB). `edge.setJournalSlots(4…64)` and `edge.setOutboxCapacity(ramRecords, ramBytes,
 persistentSlots)` change the sizes (call before `begin()`). `edge.wipeDurableStore()` forgets everything (a factory
 reset: the platform then sees a new generation of the board).
 
@@ -290,8 +302,8 @@ number.
 **Hardening.** The library checks signatures before booting anything, but physical attacks are the customer's job:
 turn on ESP32 secure boot (the bootloader then also checks each app's signature) and flash encryption for production
 boards, and use eFuse anti-rollback (`CONFIG_BOOTLOADER_APP_ANTI_ROLLBACK`, needs a custom bootloader build) if the
-security version must survive someone erasing NVS. Pico W and Pico 2 W: over-the-air updates are not supported yet;
-`enableOta()` returns false there and nothing is announced.
+security version must survive someone erasing NVS. Pico W, Pico 2 W and ESP8266: over-the-air updates are not supported
+yet; `enableOta()` returns false there and nothing is announced.
 
 ## MQTT and sleepy boards (ESP32)
 
@@ -339,7 +351,7 @@ out of the welcome with error `unsupported_transport`.
 | `edge.loop()` | Call often |
 | `edge.idle()`, `edge.queuedCommands()` | Sleepy boards: true once the commands queued for this board (`welcome.queued`) are handled, nothing waits to be sent and every record is acknowledged |
 | `edge.sleep(seconds)` | Tell the platform the board sleeps (1 s to 7 days), then close; waits up to 5 s for unacknowledged records first; reconnects after `seconds` if the board stays awake |
-| `edge.useStore(store)`, `edge.useFileStore(LittleFS, "/edge")` (ESP32, Pico), `edge.setJournalSlots(n)`, `edge.setOutboxCapacity(ram, bytes, persistent)` | Where and how much the journal and outbox keep (before `begin()`) |
+| `edge.useStore(store)`, `edge.useFileStore(LittleFS, "/edge")` (ESP32, Pico, ESP8266), `edge.setJournalSlots(n)`, `edge.setOutboxCapacity(ram, bytes, persistent)` | Where and how much the journal and outbox keep (before `begin()`) |
 | `edge.onInterrupted(cb)` | Resolve journal-tracked commands interrupted by a restart |
 | `edge.storageHealthJson()`, `edge.wipeDurableStore()`, `edge.unavailable(resource, command)` | Storage health; factory reset of the store; commands the platform cannot offer now (`welcome.unavailable`) |
 | `edge.epoch()`, `edge.generation()`, `edge.boot()`, `edge.outboxRam()`, `edge.outboxPersistent()`, `edge.budgetLeft()` | Diagnostics |
@@ -352,14 +364,14 @@ out of the welcome with error `unsupported_transport`.
 | `edge.useKeyStore(store)` (before `begin(key)`), `edge.rotatesKeys()` | Automatic key rotation for a compiled-in key (see above) |
 | `edge.enableOta(product, publicKeyPem, securityVersion)` (ESP32) | Signed over-the-air updates (see above); other boards: `EdgeClient::enableOta(…, platform)` with an `EdgeOtaPlatform` |
 | `edge.addOtaKey(pem)`, `edge.onOta(cb, retryAfterS = 900)`, `edge.ota()` | Second trusted key; defer offers; state (`ota()->phase()`, `securityVersion()`) |
-| `edge.transport().useTls(false)`, `edge.transport().setCACert(pem)` | Adapter options, ESP32 and Pico (plain `ws://` only for the local test server) |
-| `edge.transport().setNtpServers(a, b)`, `setNtpTimeoutMs(ms)`, `clockSource()` | Pico adapter: clock before TLS (`clockSourceName()` gives `ntp`, `build_time`, `already_set`) |
+| `edge.transport().useTls(false)`, `edge.transport().setCACert(pem)` | Adapter options, ESP32, Pico and ESP8266 (plain `ws://` only for the local test server) |
+| `edge.transport().setNtpServers(a, b)`, `setNtpTimeoutMs(ms)`, `clockSource()` | Pico and ESP8266 adapters: clock before TLS (`clockSourceName()` gives `ntp`, `build_time`, `already_set`) |
 
-**Frame size.** The protocol allows frames up to 64 KB. Builds for RP2040 (Pico W, Pico 2 W) cap frames at 16 KB to
-save RAM, so a capability document too large for one 16 KB `hello` stops at the first `loop()` with
-`InvalidCapabilities` and `lastError()` "hello frame would be over 16 KB" instead of running out of memory. Change the
-cap with `-DEDGE_MAX_FRAME_BYTES=<bytes>` (at most 65536). On both board families the WebSocket library drops the
-connection on any incoming frame over 15 KB, so keep command arguments small.
+**Frame size.** The protocol allows frames up to 64 KB. Builds for RP2040 (Pico W, Pico 2 W) cap frames at 16 KB and
+builds for ESP8266 at 8 KB to save RAM, so a capability document too large for one `hello` stops at the first `loop()`
+with `InvalidCapabilities` and `lastError()` "hello frame would be over 16 KB" (or 8 KB) instead of running out of
+memory. Change the cap with `-DEDGE_MAX_FRAME_BYTES=<bytes>` (at most 65536). On every board the WebSocket library
+drops the connection on any incoming frame over 15 KB, so keep command arguments small.
 
 New or changed commands after the first connection wait for an admin's approval in the Console; until then
 `edge.pending("relay1", "set_relay")` is true and the platform does not send that command.
@@ -417,10 +429,11 @@ scripts/run-host-tests.sh       # protocol core on the desktop with a fake trans
 scripts/run-conformance.sh      # the core over real sockets against the conformance server (needs Go)
 RELIABILITY=1 scripts/run-conformance.sh          # RC1-RC10 (about 6 minutes with the 2-minute outage)
 RELIABILITY=1 MQTT=1 scripts/run-conformance.sh   # the same over MQTT
-scripts/compile-boards.sh       # compile the examples for ESP32, Pico W, Pico 2 W (Arm and RISC-V) with arduino-cli
+scripts/compile-boards.sh       # compile the examples for ESP32, Pico W, Pico 2 W (Arm and RISC-V), ESP8266 with arduino-cli
 ```
 
-The host tests run twice: with the default 64 KB frame cap and with the 16 KB cap of the RP2040 build.
+The host tests run three times: with the default 64 KB frame cap, the 16 KB cap of the RP2040 build and the 8 KB cap
+of the ESP8266 build.
 `test/host/test_reliability.cpp` covers the journal (reservation, eviction, high-water mark, retire, resolver), the
 receive path (epoch, deadline, dedupe, replay protection, latest-wins), every `emit()` outcome and the write budget,
 the outbox and drop reports, generation and boot, storage health, close hints and the admission lock, with a fake
