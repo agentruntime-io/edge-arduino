@@ -21,8 +21,8 @@ class EdgeDurableStore {
  public:
   enum Area : uint8_t { Journal = 0, Outbox = 1 };
   enum Counter : uint8_t { BootCounter = 0, UserCounter = 1 };
-  static const uint8_t kMaxSlots = 64;
-  static const size_t kMaxRecordBytes = 320;  // a slot's record; the library keeps its records at 256 bytes or less
+  static constexpr uint8_t kMaxSlots = 64;
+  static constexpr size_t kMaxRecordBytes = 320;  // a slot's record; the library keeps its records at 256 bytes or less
 
   virtual ~EdgeDurableStore() {}
   // True when records survive a restart. A store that is not persistent gives no journal and no persistent outbox.
