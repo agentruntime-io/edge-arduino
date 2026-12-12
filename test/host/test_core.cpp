@@ -233,6 +233,20 @@ TEST(invalid_declarations_do_not_connect) {
 
 // ---- 3. ping / pong ------------------------------------------------------------------------------------------
 
+TEST(error_on_another_protocol_version_is_reported) {
+  // A router on another protocol version refuses the hello with an error in its own version. The client cannot
+  // speak to it, but says why instead of reconnecting in silence.
+  Rig r;
+  r.c.loop();
+  r.t.open();
+  r.c.loop();  // hello
+  r.t.recv(R"({"v":3,"type":"welcome","epoch":1,"generation":1,"endpoint_id":"ep_test","accepted":{},"pending":{}})");
+  CHECK(!r.c.ready());  // other frames of another version are still ignored
+  r.t.recv(R"({"v":3,"type":"error","code":"unsupported_version","message":"v must be 3"})");
+  CHECK_EQ(r.statuses.back(), std::string("server_error:unsupported_version"));
+  CHECK(!r.c.ready());
+}
+
 TEST(ping_answered_with_pong) {
   Rig r;
   r.up();
