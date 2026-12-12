@@ -1,6 +1,6 @@
 // AgentRuntime Edge device library - the command journal and the event outbox on a file system (LittleFS).
 // SPDX-License-Identifier: MIT
-#if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2040)
+#if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2040) || defined(ARDUINO_ARCH_ESP8266)
 
 #include "EdgeFileStore.h"
 

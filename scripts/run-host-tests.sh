@@ -9,25 +9,31 @@ source "$ROOT/scripts/host-env.sh"
 mkdir -p "$ROOT/build"
 "$CXX" $CXXFLAGS -I "$ROOT/src" -I "$ROOT/test/host" -I "$ARDUINOJSON_DIR" \
   "$ROOT/src/edge/EdgeClient.cpp" "$ROOT/src/edge/EdgeReliability.cpp" "$ROOT/test/host/test_core.cpp" -o "$ROOT/build/test_core$EXE"
-"$ROOT/build/test_core$EXE" && echo
+"$ROOT/build/test_core$EXE"; echo
 
 # The same suite with the 16 KB frame cap the RP2040 (Pico W, Pico 2 W) build uses.
 echo "-- with EDGE_MAX_FRAME_BYTES=16384 (RP2040 default)"
 "$CXX" $CXXFLAGS -DEDGE_MAX_FRAME_BYTES=16384 -I "$ROOT/src" -I "$ROOT/test/host" -I "$ARDUINOJSON_DIR" \
   "$ROOT/src/edge/EdgeClient.cpp" "$ROOT/src/edge/EdgeReliability.cpp" "$ROOT/test/host/test_core.cpp" -o "$ROOT/build/test_core_16k$EXE"
-"$ROOT/build/test_core_16k$EXE" && echo
+"$ROOT/build/test_core_16k$EXE"; echo
+
+# And with the 8 KB cap of the ESP8266 build.
+echo "-- with EDGE_MAX_FRAME_BYTES=8192 (ESP8266 default)"
+"$CXX" $CXXFLAGS -DEDGE_MAX_FRAME_BYTES=8192 -I "$ROOT/src" -I "$ROOT/test/host" -I "$ARDUINOJSON_DIR" \
+  "$ROOT/src/edge/EdgeClient.cpp" "$ROOT/src/edge/EdgeReliability.cpp" "$ROOT/test/host/test_core.cpp" -o "$ROOT/build/test_core_8k$EXE"
+"$ROOT/build/test_core_8k$EXE"; echo
 
 # Reliability (protocol v2): journal, outbox, budget, epoch, generation, health, with a fake clock and store.
 echo "-- reliability"
 "$CXX" $CXXFLAGS -I "$ROOT/src" -I "$ROOT/test/host" -I "$ARDUINOJSON_DIR" \
   "$ROOT/src/edge/EdgeClient.cpp" "$ROOT/src/edge/EdgeReliability.cpp" "$ROOT/test/host/test_reliability.cpp" \
   -o "$ROOT/build/test_reliability$EXE"
-"$ROOT/build/test_reliability$EXE" && echo
+"$ROOT/build/test_reliability$EXE"; echo
 
 "$CXX" $CXXFLAGS -I "$ROOT/src" -I "$ROOT/test/host" -I "$ARDUINOJSON_DIR" \
   "$ROOT/src/edge/EdgeClient.cpp" "$ROOT/src/edge/EdgeReliability.cpp" "$ROOT/test/host/HostWsTransport.cpp" "$ROOT/test/host/test_transport.cpp" \
   -o "$ROOT/build/test_transport$EXE" $LIBS
-"$ROOT/build/test_transport$EXE" && echo
+"$ROOT/build/test_transport$EXE"; echo
 
 # Over-the-air updates: the shared manifest vectors and the update flow against a fake platform (mbedTLS from
 # host-env.sh, the same API as the ESP32 core).

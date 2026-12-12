@@ -629,7 +629,7 @@ TEST(event_burst_50_then_10_per_second_with_a_window_of_8) {
 }
 
 TEST(frames_over_the_cap_are_refused) {
-  // The cap is 64 KB, or EDGE_MAX_FRAME_BYTES (16 KB on RP2040); the host tests run with both.
+  // The cap is 64 KB, or EDGE_MAX_FRAME_BYTES (16 KB on RP2040, 8 KB on ESP8266); the host tests run with all three.
   const size_t half = EdgeProtocol::kMaxFrameBytes / 2 + 500;  // one JSON string holds at most 65535 characters
   Rig r;
   r.up();
@@ -645,7 +645,7 @@ TEST(frames_over_the_cap_are_refused) {
   CHECK(r.t.sent.empty());
   // A large record fits while connected (RAM outbox bytes permitting); offline only 1 KB.
   JsonDocument small;
-  small["a"] = std::string(8 * 1024, 'x');
+  small["a"] = std::string(std::min<size_t>(8 * 1024, EdgeProtocol::kMaxFrameBytes / 2), 'x');
   CHECK(r.relay->emit("button_pressed", small.as<JsonVariantConst>(), "fits") == EdgeEmit::BufferedVolatile);
   r.c.loop();
   CHECK_EQ(r.count("event"), (size_t)1);

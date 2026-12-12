@@ -25,10 +25,12 @@
 
 // Largest frame this build sends or accepts. The protocol allows 64 KB; boards with little RAM build with a lower cap
 // so that an oversized hello fails before connecting (InvalidCapabilities) instead of running out of memory. Default
-// 16 KB on RP2040 (Pico W, Pico 2 W), 64 KB elsewhere. Override with -DEDGE_MAX_FRAME_BYTES=<bytes>.
+// 16 KB on RP2040 (Pico W, Pico 2 W), 8 KB on ESP8266, 64 KB elsewhere. Override with -DEDGE_MAX_FRAME_BYTES=<bytes>.
 #ifndef EDGE_MAX_FRAME_BYTES
 #if defined(ARDUINO_ARCH_RP2040)
 #define EDGE_MAX_FRAME_BYTES (16 * 1024)
+#elif defined(ARDUINO_ARCH_ESP8266)
+#define EDGE_MAX_FRAME_BYTES (8 * 1024)
 #else
 #define EDGE_MAX_FRAME_BYTES (64 * 1024)
 #endif
@@ -72,6 +74,7 @@ static const uint8_t kJournalMinSlots = 4;
 static const uint8_t kJournalMaxSlots = 64;
 static const uint8_t kJournalSlotsNvs = 8;
 static const uint8_t kJournalSlotsFile = 16;
+static const uint8_t kJournalSlotsFileSmall = 8;        // ESP8266 (about 80 KB of RAM)
 static const size_t kJournalEntryBytes = 256;
 static const size_t kJournalResultBytes = 192;           // a larger result is stored as null with rt: true
 // Event outbox (section 5.2).
@@ -79,6 +82,7 @@ static const size_t kMaxRamRecordBytes = 1024;           // largest RAM record b
 static const size_t kMaxPersistentRecordBytes = 256;
 static const uint8_t kOutboxSlotsNvs = 16;
 static const uint8_t kOutboxSlotsFile = 64;
+static const uint8_t kOutboxSlotsFileSmall = 16;        // ESP8266
 static const size_t kMaxDropRanges = 32;                 // ranges in one drop report
 static const uint32_t kDropPersistIntervalMs = 60000;    // a coalescing drop report is persisted at most once a minute
 // Flash write budget (journal reservations and persistent records together).
@@ -337,10 +341,10 @@ class EdgeClient {
   // uses NVS by default.
   void useStore(EdgeDurableStore& store) { _dstore = &store; }
   EdgeDurableStore* durableStore() const { return _dstore; }
-  // Journal capacity, 4-64 slots (default 8 with NVS, 16 with a file store). Call before begin().
+  // Journal capacity, 4-64 slots (default 8 with NVS, 16 with a file store, 8 on ESP8266). Call before begin().
   void setJournalSlots(uint8_t slots) { _journalSlotsSet = slots; }
-  // Outbox capacity: RAM records and bytes, and persistent slots (0-64; default 16 NVS, 64 file store). Call before
-  // begin(). Defaults: ESP32 64 records / 16 KB, RP2040 32 / 8 KB.
+  // Outbox capacity: RAM records and bytes, and persistent slots (0-64; default 16 NVS, 64 file store, 16 file store
+  // on ESP8266). Call before begin(). RAM defaults: ESP32 64 records / 16 KB, RP2040 32 / 8 KB, ESP8266 16 / 4 KB.
   void setOutboxCapacity(uint16_t ramRecords, uint32_t ramBytes, uint8_t persistentSlots = 255);
   // Resolve interrupted journal entries after a restart (section 4.6). Runs once per interrupted entry, from loop().
   void onInterrupted(EdgeInterruptedHandler handler) { _onInterrupted = handler; }
