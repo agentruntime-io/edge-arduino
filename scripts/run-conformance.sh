@@ -10,6 +10,10 @@
 #   RELIABILITY=1 MQTT=1 scripts/run-conformance.sh   # the same over MQTT
 #   COMPACT=1 scripts/run-conformance.sh     # the codec checks C1-C11 (server -compact), WebSocket only
 #   CODEC=json scripts/run-conformance.sh    # one pass in JSON v2 only (default: both codecs, one pass each)
+#   CODEC=compact scripts/run-conformance.sh # one pass in the compact codec only
+# One client binary, two builds: the server adds --codec json (the full build, host_client.cpp) or --codec compact
+# (the Lite build, host_lite.cpp) for each pass. RELIABILITY=1 runs JSON only unless CODEC is set: Lite keeps no
+# journal, so the reliability device exists only in the full build.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$ROOT/scripts/host-env.sh"
@@ -19,7 +23,7 @@ mkdir -p "$ROOT/build"
 "$CXX" $CXXFLAGS -DEDGE_TEST_HOOKS -I "$ROOT/src" -I "$ROOT/test/host" -I "$ARDUINOJSON_DIR" -I "$MBEDTLS_INC" \
   "$ROOT/src/edge/EdgeClient.cpp" "$ROOT/src/edge/EdgeReliability.cpp" "$ROOT/src/edge/EdgeOta.cpp" "$ROOT/src/edge/EdgeOtaManifest.cpp" \
   "$ROOT/test/host/HostWsTransport.cpp" "$ROOT/test/host/HostMqttTransport.cpp" "$ROOT/test/host/HostHttpClient.cpp" "$ROOT/test/host/HostOtaPlatform.cpp" \
-  "$ROOT/test/host/host_client.cpp" "$MBEDTLS_LIB" \
+  "$ROOT/test/host/host_client.cpp" "$ROOT/test/host/host_lite.cpp" "$MBEDTLS_LIB" \
   -o "$ROOT/build/host_client$EXE" $LIBS $MBEDTLS_LIBS
 (cd "$ROOT/conformance" && go build -o "$ROOT/build/edge-conformance$EXE" .)
 
@@ -27,8 +31,10 @@ mkdir -p "$ROOT/build"
 # client itself for each pass (-client), adding --codec and the pass's flags (--reliability --store DIR for the
 # reliability device, --profile/--compact-checks/--max-rx in the codec checks), and starting it again whenever it exits
 # with a code other than 0, like a board booting. CODEC=json runs one JSON pass without --codec (a client without the
-# flag works as before).
-CODEC="${CODEC:-both}"
+# flag works as before); CODEC=compact one compact pass (--codec compact: the Lite build).
+DEFAULT_CODEC=both
+[ -n "${RELIABILITY:-}" ] && DEFAULT_CODEC=json
+CODEC="${CODEC:-$DEFAULT_CODEC}"
 SERVER_ARGS=(-quick -addr "127.0.0.1:$PORT" -codec "$CODEC")
 [ -n "${OTA:-}" ] && SERVER_ARGS+=(-ota)
 [ -n "${RELIABILITY:-}" ] && SERVER_ARGS+=(-reliability)

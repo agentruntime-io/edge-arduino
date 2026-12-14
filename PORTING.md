@@ -579,8 +579,11 @@ check 2 (or the reliability H check) when the client's hello is in the other cod
 flags, and starts it again whenever it exits with a code other than 0 (the reliability client exits on purpose at
 fault points; that is how a board boots). The command line is split on spaces (no quoting). Its output goes to
 `-client-log FILE`. Without `-client`, the server prints the flags to add and waits for you to start the client.
-`scripts/run-conformance.sh` passes `-client` for the host build (`CODEC=json` for one JSON pass, `COMPACT=1` for
-C1-C11).
+`scripts/run-conformance.sh` passes `-client` for the host build (`CODEC=json` or `CODEC=compact` for one pass,
+`COMPACT=1` for C1-C11). The host client is one binary with both builds: `--codec json` (the default) runs the test
+device on the full build, `--codec compact` the same device on the Lite build (`test/host/host_lite.cpp`, profile 901
+from `test/host/profile_901.h`). Lite has no journal, so it has no reliability device: `RELIABILITY=1` runs JSON only
+unless `CODEC` is set, and C8 does not apply to Lite.
 
 **Client flags.** A conformance client accepts these (unknown flags must not stop it). The server adds them:
 

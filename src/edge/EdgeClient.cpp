@@ -797,7 +797,7 @@ void EdgeClient::loop() {
         hello["fw"] = _fw;
         // Heartbeat (compact protocol spec 5): the client pings; the relay applies the asked value within its limits.
         if (_heartbeatAskS) hello["heartbeat_s"] = _heartbeatAskS;
-        hello["max_rx"] = (uint32_t)kMaxFrameBytes;
+        hello["max_rx"] = _maxRx;
         // What this client is and supports (Phase 5), and its storage (reliability spec 2.1).
         JsonObject dev = hello["device"].to<JsonObject>();
         if (!_hardwareId.empty()) dev["hardware_id"] = _hardwareId;

@@ -366,6 +366,11 @@ class EdgeClient {
   // ask for more; the client pings after that long without a frame.
   void setHeartbeat(uint16_t seconds) { _heartbeatAskS = seconds; }
   uint32_t heartbeatMs() const { return _heartbeatMs; }
+  // The largest frame body hello announces (max_rx, compact protocol spec 3.8): the relay splits welcome, recheck and
+  // journal_ack to fit it. It may only lower this build's cap (EDGE_MAX_FRAME_BYTES); 0 = the cap.
+  void setMaxRx(uint32_t bytes) {
+    _maxRx = (bytes && bytes < EdgeProtocol::kMaxFrameBytes) ? bytes : (uint32_t)EdgeProtocol::kMaxFrameBytes;
+  }
   // Announce a published profile instead of the capability document (compact protocol spec 2.5): hello carries
   // profile {number, version, hash} from the generated header's kProfile. Declare the same resources, commands and
   // events with device() as before: the client still dispatches by name and checks the declarations, but they do not
@@ -587,6 +592,7 @@ class EdgeClient {
   uint32_t _heartbeatMs = EdgeProtocol::kHeartbeatDefaultS * 1000u;
   const EdgeProfileRef* _profile = nullptr;
   uint16_t _heartbeatAskS = 0;
+  uint32_t _maxRx = (uint32_t)EdgeProtocol::kMaxFrameBytes;
   bool _pingSent = false;
   std::string _closeReason;   // reason of the last close frame on this connection
   uint32_t _closeHintMs = 0;  // close server_shutdown: reconnect_after_ms
