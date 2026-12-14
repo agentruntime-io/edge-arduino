@@ -20,11 +20,11 @@ Documentation: [Devices overview](https://docs.agentruntime.io/devices/overview)
 
 | Board | Adapter | State |
 |---|---|---|
-| ESP32 (Arduino-ESP32 core 4.0.0; also run with 3.3.12) | `EdgeEsp32Transport` (WiFiClientSecure + arduinoWebSockets) | Protocol v2 compiles with core 4.0.0 (`esp32:esp32:esp32`): `examples/RelayButton` 1,258,016 bytes flash (96% of the default 1.25 MB app partition), 51,660 bytes static RAM; `ReliableDispenser` 1,259,320 / 51,692; `ProvisionedRelay` 1,294,984 (98%) / 53,060. `OtaRelay` (1.32 MB) needs the "Minimal SPIFFS" partition scheme. 0.2.0 ran against production in Espressif QEMU (core 3.3.12); not yet run on a physical board |
-| ESP32 over MQTT (same core) | `EdgeEsp32MqttTransport` (ESP-IDF esp-mqtt, MQTT over secure WebSocket) | `examples/MqttSleepySensor` compiles (`esp32:esp32:esp32`): 1,206,316 bytes flash, 51,604 bytes static RAM. Passes the conformance checklist and the reliability checks over MQTT with the host client (`MQTT=1 scripts/run-conformance.sh`); not yet run on a board, and MQTT is not yet switched on at `router.agentruntime.io` |
-| Raspberry Pi Pico W (RP2040; Arduino-Pico core 6.5.0, other versions untested) | `EdgePicoTransport` (BearSSL WiFiClientSecure + arduinoWebSockets) | Compiled, not yet run on hardware. `examples/PicoWRelayButton` (with the LittleFS store) compiles (`rp2040:rp2040:rpipicow`): 558,180 bytes flash, 73,804 bytes static RAM |
-| Raspberry Pi Pico 2 W (RP2350, Arm; Arduino-Pico core 6.5.0) | `EdgePicoTransport` | Compiled, not yet run on hardware. `rp2040:rp2040:rpipico2w`: 538,676 bytes flash, 76,304 bytes static RAM. RISC-V mode (`arch=riscv`): 599,360 bytes flash, 91,812 bytes static RAM, compile check only |
-| ESP8266 (ESP-12E/F: NodeMCU, Wemos D1 mini; ESP8266 Arduino core 3.1.2) | `EdgeEsp8266Transport` (BearSSL WiFiClientSecure + arduinoWebSockets) | Compiled, not yet run on hardware. `examples/ESP8266RelayButton` (with the LittleFS store) compiles (`esp8266:esp8266:nodemcuv2`): 478,340 bytes code in flash, 37,552 bytes static RAM (of 80 KB). WebSocket only: no MQTT, no over-the-air updates, no `beginProvisioned()` |
+| ESP32 (Arduino-ESP32 core 4.0.0; also run with 3.3.12) | `EdgeEsp32Transport` (WiFiClientSecure + arduinoWebSockets) | Full build with core 4.0.0 (`esp32:esp32:esp32`): `examples/RelayButton` 1,263,156 bytes flash (96% of the default 1.25 MB app partition), 51,692 bytes static RAM. Use the "Minimal SPIFFS" partition scheme (1.9 MB app) for the full build: `RelayButton` 64%, `ReliableDispenser` 1,264,448 (64%), `ProvisionedRelay` 1,300,004 (66%), `OtaRelay` 1,329,620 (67%). The Lite build (`examples/LiteRelayButton`, 1,157,736, 88%) fits the default partition, also on the ESP32-C3. 0.2.0 ran against production in Espressif QEMU (core 3.3.12); not yet run on a physical board |
+| ESP32 over MQTT (same core) | `EdgeEsp32MqttTransport` (ESP-IDF esp-mqtt, MQTT over secure WebSocket) | `examples/MqttSleepySensor` compiles (`esp32:esp32:esp32`, Minimal SPIFFS): 1,211,116 bytes flash, 51,628 bytes static RAM. Passes the conformance checklist and the reliability checks over MQTT with the host client (`MQTT=1 scripts/run-conformance.sh`); not yet run on a board, and MQTT is not yet switched on at `router.agentruntime.io` |
+| Raspberry Pi Pico W (RP2040; Arduino-Pico core 6.5.0, other versions untested) | `EdgePicoTransport` (BearSSL WiFiClientSecure + arduinoWebSockets) | Compiled, not yet run on hardware. `examples/PicoWRelayButton` (with the LittleFS store) compiles (`rp2040:rp2040:rpipicow`): 561,852 bytes flash, 73,836 bytes static RAM (Lite: 472,512 / 78,076) |
+| Raspberry Pi Pico 2 W (RP2350, Arm; Arduino-Pico core 6.5.0) | `EdgePicoTransport` | Compiled, not yet run on hardware. `rp2040:rp2040:rpipico2w`: 542,396 bytes flash, 76,336 bytes static RAM. RISC-V mode (`arch=riscv`): 603,396 bytes flash, 91,844 bytes static RAM, compile check only |
+| ESP8266 (ESP-12E/F: NodeMCU, Wemos D1 mini; ESP8266 Arduino core 3.1.2) | `EdgeEsp8266Transport` (BearSSL WiFiClientSecure + arduinoWebSockets) | Compiled, not yet run on hardware. `examples/ESP8266RelayButton` (with the LittleFS store) compiles (`esp8266:esp8266:nodemcuv2`): 482,380 bytes code in flash, 37,760 bytes static RAM (of 80 KB); Lite 384,428 / 36,468 and no protocol heap. WebSocket only: no MQTT, no over-the-air updates, no `beginProvisioned()` |
 | Anything else | Write an `EdgeTransport` ([PORTING.md](PORTING.md)) | |
 
 ## Quick start (ESP32, Pico W, Pico 2 W, ESP8266)
@@ -130,7 +130,20 @@ resources, commands, events, the receive and send buffers, the RAM outbox, the a
 buffer). The settings are part
 of the class's link name, so two files built with different settings fail to link instead of misbehaving.
 
-LITE_SIZES_TABLE
+Sizes of `examples/LiteRelayButton` next to the full build's relay example, same cores and libraries (compiled, not
+yet run on a board):
+
+| Board | Full build: flash / static RAM | Lite: flash / static RAM |
+|---|---|---|
+| ESP32 (`esp32:esp32:esp32`, default partition) | 1,263,156 (96%) / 51,692 | 1,157,736 (88%) / 56,196 |
+| ESP32-C3 (default partition) | does not fit (1,354,777 on Minimal SPIFFS) | 1,243,309 (94%) / 45,172 |
+| Raspberry Pi Pico W | 561,852 / 73,836 | 472,512 / 78,076 |
+| ESP8266 (NodeMCU), code in flash / RAM | 482,380 / 37,760 | 384,428 / 36,468 |
+
+Lite keeps its buffers in static RAM and allocates nothing after `begin()`. The full build allocates about 11 KB on
+the heap at run time, so Lite leaves more free heap even where its static RAM is higher. Over the air, Lite's hello is
+94 bytes (733 in JSON), a command 25 and its ack 12 (154 and 92), and an idle connection costs about 138 KB a day
+(the device pings after two minutes of silence).
 
 ## Upgrading from 0.1.x
 
