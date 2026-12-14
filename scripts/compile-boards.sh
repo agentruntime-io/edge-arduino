@@ -38,10 +38,10 @@ BOARDS=(
 # A Lite build must contain no ArduinoJson code (compact protocol spec 6.2): not in the libraries the builder used,
 # and no ArduinoJson symbol or object in the linker map.
 check_no_json() {
-  local out="$1" log="$1/compile.log" map
+  local out="$1" log="$1/compile.log" map  # libraries/ in the build path holds one folder per library compiled
   map="$(ls "$out"/*.map 2>/dev/null | head -1)"
-  if grep -qi "ArduinoJson" <(sed -n '/^Used librar/,$p' "$log"); then
-    echo "FAILED: ArduinoJson is among the libraries used"; return 1
+  if ls -d "$out"/libraries/ArduinoJson* >/dev/null 2>&1 || grep -qi "ArduinoJson" <(sed -n '/^Used librar/,$p' "$log"); then
+    echo "FAILED: the builder used the ArduinoJson library"; return 1
   fi
   if [ -z "$map" ]; then echo "FAILED: no linker map in $out"; return 1; fi
   if grep -q "ArduinoJson" "$map"; then
