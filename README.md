@@ -4,7 +4,7 @@ Connect a board to [AgentRuntime](https://agentruntime.io). Workflows and agents
 workflows, and its last reported state is kept. The board keeps one outbound TLS WebSocket to the platform: no
 tunnel, no broker, no inbound port.
 
-**Status:** 0.2.0 speaks **protocol version 2** (the Edge reliability release: a persistent command journal, an
+**Status:** 0.3.0 adds **ESP8266** (NodeMCU, Wemos D1 mini; compiled, not yet run on a board). Since 0.2.0 the library speaks **protocol version 2** (the Edge reliability release: a persistent command journal, an
 acknowledged event outbox, session epochs). `router.agentruntime.io` runs version 2 since 2026-12-12 and refuses
 0.1.x boards with `unsupported_version`, so update every board (see "Upgrading from 0.1.x"). Compiled for
 Arduino-ESP32 core 4.0.0 (ESP32), Arduino-Pico core 6.5.0 (Raspberry Pi Pico W, Pico 2 W) and ESP8266 Arduino core
@@ -32,8 +32,8 @@ Documentation: [Devices overview](https://docs.agentruntime.io/devices/overview)
 1. Install the library: search for **AgentRuntimeEdge** in the Arduino Library Manager, which also installs its
    dependencies **ArduinoJson** 7 and **WebSockets** (Markus Sattler, 2.4 or newer). With arduino-cli:
    `arduino-cli lib install AgentRuntimeEdge`. In Wokwi, add `AgentRuntimeEdge` to `libraries.txt`. Without the Library
-   Manager, download `AgentRuntimeEdge-0.2.0.zip` from the
-   [GitHub release](https://github.com/agentruntime-io/edge-arduino/releases/tag/v0.2.0) and choose
+   Manager, download `AgentRuntimeEdge-0.3.0.zip` from the
+   [GitHub release](https://github.com/agentruntime-io/edge-arduino/releases/tag/v0.3.0) and choose
    **Sketch > Include Library > Add .ZIP Library**.
 2. In the AgentRuntime Console, open **Devices** and choose **Add endpoint**. Copy the firmware line it shows once,
    `#define EDGE_KEY "are_…"`.
