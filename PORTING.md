@@ -134,7 +134,7 @@ another `v` and frame types you do not know.
 | Step | You send | You receive |
 |---|---|---|
 | After connecting | `{"v":2,"type":"hello","fw":"…","device":{…},"capabilities":{…}}` | `{"v":2,"type":"welcome","endpoint_id":"ep_…","epoch":7,"generation":1,"accepted":{…},"pending":{…},"limits":{…}}` |
-| Every 30 s (WebSocket) | `{"v":2,"type":"pong"}` (echo the ping's `id`) | `{"v":2,"type":"ping"}` |
+| After H seconds with no frame received (WebSocket; H = `welcome.heartbeat_s`, default 120) | `{"v":2,"type":"ping"}` | `{"v":2,"type":"pong"}` |
 | A command arrives | stages (journal-tracked only), then `{"v":2,"type":"ack","id":"…","status":"done","result":{…}}` or a refusal | `{"v":2,"type":"command","id":"cmd_…","seq":41,"epoch":7,"resource":"relay1","command":"set_relay","args":{…},"ttl_ms":10000,"journal":true,"order":"latest"}` |
 | A journal-tracked command runs | `{"v":2,"type":"stage","id":"…","stage":"received"}`, then `…"stage":"executing"}` | |
 | A command is refused before it ran | `{"v":2,"type":"error","code":"stale_session","message":"…","id":"cmd_…"}` | |
@@ -241,16 +241,23 @@ meaning **definitely not executed**):
 6. **Reservation** (journal-tracked): a reusable slot (`journal_full` when none), two write tokens from the flash
    budget (`journal_busy`), a healthy store (`storage_failed`; also without a persistent journal).
 7. **Run.** Unknown resource or command, or `args` not an object: `ack` `failed` with `unknown_resource`,
-   `unknown_command` or `invalid_args`. Volatile: run the handler and `ack`. Journal-tracked: send `stage received`,
+   `unknown_command` or `invalid_args`. A field of the input schema's `required` list missing from `args`: refused
+   `invalid_args` (an `error` frame; not executed). The device checks no other schema rule. Volatile: run the handler
+   and `ack`; a result that would put the `ack` over the frame cap is answered with the handler's status,
+   `result: null` and `result_truncated: true`. Journal-tracked: send `stage received`,
    commit the journal entry as executing (the **intent**; a failed write refuses `storage_failed`), send
    `stage executing`, run the handler, commit the **outcome**, then `ack` with `recorded: true`. If the outcome write
    fails, `ack` the true status with `recorded: false`; the entry stays executing on flash, so after a reboot it reads
    interrupted (uncertain), never failed.
 
-Ack error codes (`ack.error`): `unknown_resource`, `unknown_command`, `invalid_args`, `busy` (more than 16 commands
-waiting), `result_too_large`, `failed` (the handler returned false without a message), or the handler's own message.
-Refusal codes (`error.code`, not executed): `stale_session`, `expired`, `stale_command`, `superseded`, `journal_full`,
-`journal_busy`, `storage_failed`.
+Ack error codes (`ack.error`): `unknown_resource`, `unknown_command`, `invalid_args` (`args` not an object), `busy`
+(more than 16 commands waiting), `failed` (the handler returned false without a message), or the handler's own
+message. `result_too_large` is no longer sent: an oversized result is `result_truncated`, journal-tracked or not.
+Refusal codes (`error.code`, not executed): `stale_session`, `expired`, `stale_command`, `superseded`, `invalid_args`
+(a required field missing), `journal_full`, `journal_busy`, `storage_failed`.
+
+A hello refused for its profile (`error` `unknown_profile`, `profile_mismatch` or `profile_not_allowed`, then a
+close) is retried after a random 150-300 s; the client keeps trying (status `InvalidCapabilities` with the code).
 
 ### Recheck
 
@@ -361,10 +368,12 @@ last 60 s, or the store did not open), `outbox_full`. A failed write makes the s
 - After `close` with `rotated` or `replaced`, wait at least 30 s (the key is dead, or another connection holds it).
   After `close` with `rekey` (you just acked a new key), reconnect at once with the new key.
   After `close` with `revoked`, stop reconnecting until the key is changed.
-- Drop the connection and reconnect when no frame arrives for 90 s (three missed pings), when the handshake does not
-  finish in 30 s, or when no `welcome` arrives within 30 s of `hello`. Over MQTT the server sends no pings: MQTT
-  keepalive (30 to 300 s) keeps the connection, so a transport that owns keepalive (`ownsKeepalive()`) skips the 90 s
-  rule.
+- Heartbeat (the device drives it): `hello` may ask for `heartbeat_s` (the server keeps it within 30-240 s) and
+  `welcome.heartbeat_s` gives the value H in force (default 120). Send `ping` once H seconds pass with no frame
+  received; any frame counts. Drop the connection and reconnect when nothing arrives for H + 30 s, when the handshake
+  does not finish in 30 s, or when no `welcome` arrives within 30 s of `hello`. The server never pings; it drops a
+  device silent for 2H + 30 s. Over MQTT, MQTT keepalive (30 to 300 s) keeps the connection, so a transport that owns
+  keepalive (`ownsKeepalive()`) skips the heartbeat.
 - Sleepy devices: the first `welcome` of a connection may carry `queued`, the number of queued commands the server
   sends now. Handle them, wait until every answer and record is out and acked (at most 5 s), then send
   `{"v":2,"type":"sleep","for_s":N}` (1 to 604800) and close the connection.
@@ -474,6 +483,42 @@ an `EdgeOtaPlatform` (slots, boot partition, persistent store, HTTPS download, r
   heap during a download on a real board and raise the floor, or close the socket during the download, if it is
   tight. Not measured yet: no board was available when this was built.
 
+### The compact binary codec
+
+The same protocol also has a compact binary encoding, which the Lite build (`AgentRuntimeEdgeLite.h`,
+`src/edge/lite/`) speaks. The meaning of every message is the same as above; only the bytes differ. The server picks
+the codec from the first frame: a binary frame whose first byte is `0x01` (hello) means compact for the whole
+connection, and a text frame means JSON.
+
+- **Frame:** `op` (1 byte), `len` (2 bytes, big-endian), then `len` bytes of body, sent as one WebSocket binary frame.
+  Only MCP frames (`0x40`, `0x41`) may use the extended length (`len` = `0xFFFF`, then 4 bytes).
+- **Opcodes:** hello `0x01`, welcome `0x02`, ping `0x03`, pong `0x04`, close `0x05`, error `0x06`, sleep `0x07`,
+  health `0x08`, command `0x10`, ack `0x11`, stage `0x12`, outcome `0x13`, recheck `0x14`, journal_ack `0x15`,
+  event `0x20`, event_ack `0x21`, events_dropped `0x22`, state `0x23`, desired `0x24`, rekey `0x30`/`0x31`, OTA
+  `0x38`-`0x3A`, MCP `0x40`/`0x41`.
+- **Numbers instead of names:** resources are indexes, and commands, events and fields are numbers (1-255). They come
+  from a published profile (hello carries its number, version and an 8-byte hash) or, in dynamic mode, from the
+  order of the capability document the device sends in hello.
+- **Commands** carry `seq` and an 8-byte command key (the first 8 bytes of SHA-256 of the command id) instead of the
+  id. Dedupe, the answer window and the journal key on the command key; acks and outcomes name the `seq`.
+- **Values:** with a profile, a value whose fields are all fixed-width (or strings up to 255 bytes) is positional
+  (a presence bitmap for optional fields, then the fields in number order); any other value is a CBOR map keyed by
+  field number. In dynamic mode values are CBOR maps with text keys.
+- **`max_rx`** in hello says the largest frame the device can receive; the server cuts recheck and journal_ack lists
+  to fit.
+
+- **Framing errors close the connection.** A frame whose `len` does not match the message, an extended length on a
+  frame other than MCP, or a text frame on a compact session: send `error invalid_frame`, close, and reconnect with
+  the backoff. A frame larger than the `max_rx` the device announced is refused `frame_too_large` and the connection
+  stays.
+- **Receive checks** are the same as in JSON, in the same order: another epoch `stale_session`; `ttl_ms` 0 `expired`
+  (expired when the time since receipt ≥ `ttl_ms`); then dedupe by `ck`. A profile command missing a required field
+  is refused `invalid_args` and not run. A result that does not fit the device's buffer or a frame is answered with
+  `result_truncated` and no result. Recheck items of another generation answer `forgotten` before anything else.
+
+`test/vectors/compact_frames.json` holds byte-exact frames for each opcode. They are the same vectors the server's
+codec is tested with, and `test/host/test_lite.cpp` checks the Lite build against them.
+
 ## 4. Conformance checklist
 
 A client is compatible when it passes all of these against the conformance server:
@@ -481,7 +526,8 @@ A client is compatible when it passes all of these against the conformance serve
 1. Connects with the key in the header and is refused with a bad key, without a fast retry loop.
 2. Sends `hello` with a capability document that passes the platform's validation, and `device.boot` and
    `device.generation`.
-3. Answers `ping` within 10 seconds, every time, for an hour.
+3. Pings the server when it has received nothing for the heartbeat `H` (`welcome.heartbeat_s`), and stays connected
+   for an hour. The server never pings; it answers each `ping` with `pong` at once.
 4. Runs a command and answers `ack` within its `ttl_ms`; answers a repeated `id` with the stored answer and
    `replayed: true`, without running it again; refuses an expired command (`error` `expired`) and a command of another
    session epoch (`error` `stale_session`).
@@ -496,12 +542,16 @@ A client is compatible when it passes all of these against the conformance serve
     generation `forgotten`.
 
 **Running it.** `cd conformance && go run .` (add `-quick` for a short desk run, `-addr 0.0.0.0:8787` to reach it
-from a board). It prints the URL and test key, then:
+from a board). It prints the URL and test key. By default every check group runs twice, once per codec (see
+"Codecs and passes" below). Then, in each pass:
 
 - refuses the first two connection attempts with 401 and measures the retry gaps (check 1);
 - validates `hello` with the platform's rules and answers `welcome` with an epoch, generation 1 and the limits,
   accepting every resource (check 2);
-- pings every 30 s for the soak, an hour by default (check 3);
+- applies a heartbeat in every `welcome` (`heartbeat_s`: the hello's `heartbeat_s` within 30-240 s, default 120;
+  `-quick` and `-heartbeat N` apply N seconds, 5 with `-quick`), stays quiet for the soak (an hour by default) and
+  checks that the client pings after each `H` without a frame (not much earlier, and never a silence much longer
+  than `H` without one); it drops a WebSocket that sends nothing for 2H + 30 s (check 3);
 - sends the first declared command with arguments built from its schema (`-command`, `-args` to choose), repeats its
   id, then sends one with `ttl_ms: 0` and one with another epoch (check 4);
 - waits for an event, a state report and a burst of at least 50 events in one second, acking every record and
@@ -518,7 +568,107 @@ a valid `for_s`, then the client hangs up within 5 s.
 **Over-the-air updates.** `go run . -quick -ota` runs five extra checks (O1-O5) instead: the `ota` block in `hello`,
 refusing an image with a bad signature, a signed update's status sequence with a download cut off halfway (the client
 must resume with `Range`), and after the restart `hello` with `ota {id, result: booted}` plus `confirmed`. The client
-must trust the published test key "a" of `test/vectors/ota_vectors.json`.
+must trust the published test key "a" of `test/vectors/ota_vectors.json`. These run once, in the codec the client
+picks (with an explicit `-codec json` or `-codec compact`, in that one).
+
+### Codecs and passes
+
+The server speaks both codecs of the compact protocol spec: JSON v2 and the compact binary codec. The first frame of
+a connection picks it: a text frame is JSON, a binary frame starting with `0x01` (a compact hello) is compact. From
+then on every frame both ways uses that codec. The server decodes compact frames to JSON and encodes its answers
+through the relay's own codec package (agentruntime-mcp-go `relay/edgecodec`), so every check runs unchanged in both.
+
+`-codec json|compact|both` (default `both`) chooses the passes. With `both`, the base checklist, `-reliability`
+(RC1-RC10) and `-compact` (C1-C11) each run twice against the same client, started again for each pass. A pass fails
+check 2 (or the reliability H check) when the client's hello is in the other codec.
+
+**Starting the client.** With `-client "<command line>"` the server starts the client itself, adding the pass's
+flags, and starts it again whenever it exits with a code other than 0 (the reliability client exits on purpose at
+fault points; that is how a board boots). The command line is split on spaces (no quoting). Its output goes to
+`-client-log FILE`. Without `-client`, the server prints the flags to add and waits for you to start the client.
+`scripts/run-conformance.sh` passes `-client` for the host build (`CODEC=json` or `CODEC=compact` for one pass,
+`COMPACT=1` for C1-C11). The host client is one binary with both builds: `--codec json` (the default) runs the test
+device on the full build, `--codec compact` the same device on the Lite build (`test/host/host_lite.cpp`, profile 901
+from `test/host/profile_901.h`). Lite has no journal, so it has no reliability device: `RELIABILITY=1` runs JSON only
+unless `CODEC` is set, and C8 does not apply to Lite.
+
+**Client flags.** A conformance client accepts these (unknown flags must not stop it). The server adds them:
+
+| Flag | When | The client |
+|---|---|---|
+| `--codec json\|compact` | every pass of `-codec both` or `-codec compact` (not with an explicit `-codec json`, so a client without the flag still runs that pass) | speaks that codec |
+| `--reliability --store DIR` | `-reliability` passes and C8 | is the reliability test device below, its store in `DIR` (a fresh directory per pass) |
+| `--compact-checks` | C1, C3, C6, C7, C9-C11 | adds resource `types` to the base test device (below) |
+| `--profile N` | C3-C6, C9-C11 | sends `"profile": {"number": N, "version": 1, "hash": <the pinned hash of N>}` instead of `capabilities` |
+| `--profile-hash HEX` | C4 | sends this hash instead of the pinned one |
+| `--max-rx N` | C10 | says `max_rx: N` in `hello` |
+
+**Heartbeat (compact protocol spec 5).** The server sends no pings on any codec. The client asks for a heartbeat in
+`hello.heartbeat_s` (0 = the default); `welcome.heartbeat_s` is the one applied. The client pings when it has
+received nothing for `H`, and drops the connection and reconnects when nothing arrives for `H + 30 s`. The server
+answers every `ping` with `pong` (JSON: echoing `id`) and drops a WebSocket silent for `2H + 30 s`. Over MQTT the
+transport's keepalive does this job: no ping frames.
+
+**max_rx.** `hello.max_rx` is the largest frame body the client accepts (compact: after the 3-byte header; JSON: the
+text). The server splits `welcome`, `recheck` and `journal_ack` to fit it: the welcome keeps as many recheck items
+and journal acks as fit, `recheck` frames (`more: true` but on the last) and `journal_ack` frames carry the rest,
+and never more than 32 recheck items a frame. Nothing is dropped.
+
+### Codec checks (`-compact`, C1-C11)
+
+`go run . -compact -quick` (WebSocket only) runs the checks of the compact protocol spec, section 12, once per codec
+where they apply. The client is started once per phase with the flags of that phase:
+
+| Phase | Client flags | Checks |
+|---|---|---|
+| profile | `--compact-checks --profile 901 --max-rx 1024` | C1, C3, C6, C11, C10, C9, then C2 (compact) |
+| dynamic | `--compact-checks` | C7 (compact only) |
+| mismatch | `--profile 901 --profile-hash 0000000000000000` | C4 |
+| unknown | `--profile 999` | C5 |
+| records | `--reliability --store DIR` | C8 |
+
+**Test profiles.** The server knows two profiles, numbered in the platform range, as wire tables in
+`conformance/profile_901.json` (the base test device and resource `types`) and `conformance/profile_902.json` (the
+reliability device `rel`). It accepts only these numbers, version 1, with these hashes, and refuses anything else as
+control does (`unknown_profile`, `profile_mismatch`, each followed by a close):
+
+| Profile | Hash (`hello.profile.hash`) |
+|---|---|
+| 901 | `f57b1e6e36914ee9` |
+| 902 | `c9d48d72082ddb82` |
+
+The hashes are not control's wire hash (SHA-256 of the RFC 8785 projection, spec 2.4). For conformance they are only
+stable values: the first 8 bytes of SHA-256 of the table file with LF line endings. Generate the client's profile
+constants (resource indexes, command and event ids, field numbers, enum indexes) from those files.
+
+**The `types` resource** (`--compact-checks`), declared after `relay1`, its commands in this order:
+
+| Command | Args | Answers |
+|---|---|---|
+| `echo` | every field type of profile 901: `b` bool (required), `i` int, `i8`…`i64`, `u` uint, `u8`…`u64`, `f` float, `f32`, `f64`, `s` string, `by` bytes, `e` enum (off, auto, on), `arr` array of int16, `obj` object {`x` int32, `label` string}, `any` | its args as the result; a missing `b` is refused with `error invalid_args` (not executed) |
+| `mixed` | none | `{"n": 1}` plus any undeclared field, for example `"note": "mixed"` (a name key next to field numbers) |
+| `big` | `bytes` uint32 (required) | a result `{"data": "<bytes characters>"}`; larger than the client's frame cap, so the client answers `result_truncated: true` and no result |
+
+In dynamic mode the document declares the same commands with JSON Schemas (`echo` requires `b`).
+
+| # | Check | Pass when |
+|---|---|---|
+| C1 | Codec choice | the first frame is a hello in the pass's codec and the server sent nothing before it; a command sent in the other codec mid-session is not executed (closing the connection is what the relay does; refusing or ignoring the frame also passes, and the note says which) |
+| C2 | Bad frames (compact) | a frame whose length does not match, and an `event_ack` with the extended length (MCP frames only), each make the client close the connection; an `error invalid_frame` first is recommended |
+| C3 | Profile hello | profile 901 is accepted; `set_relay` (fixed args) answers `{"relay": true}`; the button event and the state after the welcome decode in the profile's numbering |
+| C4 | Profile mismatch | the server answers `error profile_mismatch` and closes; the client does not come back for 150 s (`-quick`: `-revoke-wait`, 15 s): profile refusals are retried after 2.5-5 minutes |
+| C5 | Unknown profile | `error unknown_profile` and a close; the same wait |
+| C6 | Typed args | `echo` returns all 20 fields equal (integers exactly); compact results use field numbers; `echo` without `b` is refused `invalid_args` |
+| C7 | Dynamic mode (compact) | the document's order numbers the commands (`echo` 1, `mixed` 2, `big` 3: command 2 runs `mixed`); the echo result and the event payload are CBOR maps with text keys |
+| C8 | Record ids | live records carry no `full_id` and a known time, and three consecutive ones are acked by one `event_ack` range; a refused record is dropped, not sent again; after a restart, unacked persistent records come back with `full_id` and the time unknown (or `ts`), never `age_ms` |
+| C9 | Heartbeat | with `heartbeat_s: 30` in the welcome and the server silent, the client pings after 30 s; the pong is sent; the next ping is left unanswered, and the client drops the connection 30 s later (H + 30 s after the pong) and reconnects |
+| C10 | max_rx | the welcome after a reconnect lists 40 recheck items; they arrive split (no frame over 1024 bytes, at most 32 items a frame) and the client answers all 40 `not_executed` |
+| C11 | Results | `mixed` is accepted with declared and undeclared keys (compact: field numbers and names in one map); `big` 70000 bytes answers `result_truncated: true` without a result |
+
+Where the server differs from the router today (agentruntime-mcp-go 79c0277): the router answers a text frame on a
+compact session, and an undecodable compact frame other than the hello, with `invalid_frame` but keeps the
+connection; and it answers a profile refusal without closing at once (the device closes, or the hello wait ends the
+connection). The conformance server follows the spec: it closes.
 
 ### Reliability checks (`-reliability`, RC1-RC10)
 
@@ -530,8 +680,9 @@ holds them, or delays them 300 ms (to see the window). Every port runs these che
 against this server, so this server is the reference.
 
 The client under test is a **test device** with a persistent store that survives a restart, restarted by a runner
-whenever it exits (`scripts/run-conformance.sh` with `RELIABILITY=1` does this for the host build:
-`test/host/host_client.cpp --reliability --store DIR`). It declares resource `rel`:
+whenever it exits (with `-client` the server does this, adding `--reliability --store DIR` with a fresh directory per
+pass; `scripts/run-conformance.sh` with `RELIABILITY=1` runs it for the host build, `test/host/host_client.cpp`). In
+profile mode it may send profile 902 instead of its document. It declares resource `rel`:
 
 | Command | Class, delivery | Does |
 |---|---|---|
@@ -589,7 +740,13 @@ lowered. "C++" names the constant in `src/edge/EdgeClient.h` (`EdgeProtocol::`).
 | Close `rotated` / `replaced` | at least 30 s (backoff step 5) | |
 | Close `server_shutdown` with `reconnect_after_ms` | exactly that long, no backoff step, no jitter (capped at 5 min) | |
 | 503 with `Retry-After` | min(Retry-After, 60 s) | `kRetryAfterMaxMs` |
-| No frame from the server (WebSocket) / handshake / welcome | 90 s / 30 s / 30 s | `kIdleTimeoutMs`, `kConnectTimeoutMs` |
+| Heartbeat `H` (WebSocket) | asked in `hello.heartbeat_s` (0 = the default), applied in `welcome.heartbeat_s`: default 120 s, within 30-240 s | `_heartbeatMs` |
+| Device ping | after `H` with no frame received; the server never pings and answers `pong` at once | |
+| No frame from the server (WebSocket) / handshake / welcome | `H` + 30 s (a ping unanswered for 30 s) / 30 s / 30 s | `kHeartbeatSlackMs`, `kConnectTimeoutMs` |
+| The server drops a silent WebSocket | after 2`H` + 30 s without a frame | |
+| `max_rx` (largest frame body the device accepts, in `hello`) | ESP8266 1,024 B; RP2040 4,096 B; ESP32 8,192 B; MicroPython 4,096 B; `agentruntime connect` 65,535 B. The server splits `welcome`, `recheck` and `journal_ack` to fit it | |
+| Compact frame | 3-byte header (opcode, u16 length; extended u32 length for MCP frames only), at most 65,535 B of body; one frame per WebSocket binary message or MQTT payload | |
+| Profile refusal (`unknown_profile`, `profile_mismatch`, `profile_not_allowed`) | retried after 2.5-5 minutes | |
 | Commands waiting to run | 16 (more: `busy`, or `journal_busy` when journal-tracked) | `kMaxQueuedCommands` |
 | Volatile answers remembered | 32 per resource | `kDedupWindow` |
 | Acks and outcomes waiting for the next welcome | 16 (oldest dropped; the platform rechecks) | `kMaxPendingAnswers` |

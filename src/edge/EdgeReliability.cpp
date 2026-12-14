@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: MIT
 //
 // The reliability parts of protocol v2 (sections 4.3, 5 and 5.7 of the Edge reliability spec), as EdgeClient members.
+#include "EdgeConfig.h"
+// Full (JSON) build only: compiled when ArduinoJson is on the include path (EdgeConfig.h).
+#if EDGE_WITH_JSON
 #include <stdio.h>
 #include <string.h>
 
@@ -912,3 +915,5 @@ void EdgeClient::sendHealth(bool force) {
     _lastDegraded = deg;
   }
 }
+
+#endif  // EDGE_WITH_JSON

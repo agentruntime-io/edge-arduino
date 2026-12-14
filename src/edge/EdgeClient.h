@@ -21,6 +21,7 @@
 #include "EdgeDurableStore.h"
 #include "EdgeHttpClient.h"
 #include "EdgeKeyStore.h"
+#include "EdgeProfile.h"
 #include "EdgeTransport.h"
 
 // Largest frame this build sends or accepts. The protocol allows 64 KB; boards with little RAM build with a lower cap
@@ -62,7 +63,12 @@ static const uint32_t kStateIntervalMs = 1000;           // per resource
 static const uint32_t kBackoffMinMs = 1000;
 static const uint32_t kBackoffMaxMs = 60000;
 static const uint32_t kRetryAfterMaxMs = 60000;          // a 503 Retry-After is followed up to 60 s
-static const uint32_t kIdleTimeoutMs = 90000;            // no frame from the server (3 missed pings)
+static const uint32_t kProfileRefusalMinMs = 150000;     // a refused profile is retried after 150-300 s
+static const uint32_t kIdleTimeoutMs = 90000;            // before the welcome: no frame from the server
+// Heartbeat (compact protocol spec 5): the client pings after H without a frame (H from the welcome, default 120 s)
+// and reconnects when nothing arrives for H + 30 s. The relay sends no pings.
+static const uint32_t kHeartbeatDefaultS = 120;
+static const uint32_t kHeartbeatSlackMs = 30000;
 static const uint32_t kConnectTimeoutMs = 30000;         // handshake not finished
 static const uint32_t kMaxSleepSeconds = 7 * 24 * 3600;  // longest sleep frame the server accepts
 static const uint32_t kSleepFlushMs = 5000;              // sleep() waits this long for unsent records and answers
@@ -267,6 +273,7 @@ class EdgeResource {
   friend class EdgeClient;
   struct Command {
     std::string name, description, cls, schema;
+    std::vector<std::string> required;  // the input schema's "required" list, read once at declaration
     EdgeCommandHandler handler;
     EdgeCommandOptions options;
     std::string delivery, tracking, retry;  // copies of the option strings
@@ -357,6 +364,21 @@ class EdgeClient {
   // with a key store the client announces "rekey" and stores, switches and confirms new keys itself.
   void setKey(const char* key);
   void setFirmwareVersion(const char* fw) { _fw = fw ? fw : ""; }
+  // Ask the relay for a heartbeat (seconds; the relay keeps it within 30-240; 0 = its default, 120). Battery boards
+  // ask for more; the client pings after that long without a frame.
+  void setHeartbeat(uint16_t seconds) { _heartbeatAskS = seconds; }
+  uint32_t heartbeatMs() const { return _heartbeatMs; }
+  // The largest frame body hello announces (max_rx, compact protocol spec 3.8): the relay splits welcome, recheck and
+  // journal_ack to fit it. It may only lower this build's cap (EDGE_MAX_FRAME_BYTES); 0 = the cap.
+  void setMaxRx(uint32_t bytes) {
+    _maxRx = (bytes && bytes < EdgeProtocol::kMaxFrameBytes) ? bytes : (uint32_t)EdgeProtocol::kMaxFrameBytes;
+  }
+  // Announce a published profile instead of the capability document (compact protocol spec 2.5): hello carries
+  // profile {number, version, hash} from the generated header's kProfile. Declare the same resources, commands and
+  // events with device() as before: the client still dispatches by name and checks the declarations, but they do not
+  // go over the air. The platform refuses a profile it does not know (unknown_profile, profile_mismatch,
+  // profile_not_allowed: InvalidCapabilities with the code); the client then tries again after 150-300 s.
+  void useProfile(const EdgeProfileRef& profile) { _profile = &profile; }
 
   // Signed over-the-air updates (Phase 5 part C, EdgeOta.h). product: the name compiled into this firmware;
   // publicKeyPem: the workspace's signing public key (ECDSA P-256 PEM); securityVersion: this image's anti-downgrade
@@ -569,6 +591,12 @@ class EdgeClient {
   uint32_t _waitMs = 0;       // Waiting: delay before the next attempt
   uint8_t _failures = 0;      // consecutive failed connections since the last welcome
   uint32_t _lastRx = 0;
+  uint32_t _heartbeatMs = EdgeProtocol::kHeartbeatDefaultS * 1000u;
+  const EdgeProfileRef* _profile = nullptr;
+  uint16_t _heartbeatAskS = 0;
+  uint32_t _maxRx = (uint32_t)EdgeProtocol::kMaxFrameBytes;
+  bool _profileRefused = false;  // the hello's profile was refused: the next attempt waits 150-300 s
+  bool _pingSent = false;
   std::string _closeReason;   // reason of the last close frame on this connection
   uint32_t _closeHintMs = 0;  // close server_shutdown: reconnect_after_ms
   bool _closeHint = false;

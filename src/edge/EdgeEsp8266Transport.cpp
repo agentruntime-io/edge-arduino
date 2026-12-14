@@ -145,6 +145,11 @@ bool EdgeEsp8266Transport::sendText(const char* data, size_t len) {
   return _ws.sendTXT(reinterpret_cast<const uint8_t*>(data), len);
 }
 
+bool EdgeEsp8266Transport::sendBinary(const uint8_t* data, size_t len) {
+  if (!_open) return false;
+  return _ws.sendBIN(const_cast<uint8_t*>(data), len);
+}
+
 void EdgeEsp8266Transport::poll() {
   if (_stage == Stage::WaitClock) {
     if (clockSet()) {
@@ -188,6 +193,9 @@ void EdgeEsp8266Transport::handleEvent(WStype_t type, uint8_t* payload, size_t l
       break;
     case WStype_TEXT:
       if (_onText) _onText(_textCtx, reinterpret_cast<const char*>(payload), length);
+      break;
+    case WStype_BIN:
+      if (_onBinary) _onBinary(_binaryCtx, payload, length);
       break;
     case WStype_FRAGMENT_TEXT_START:
       _fragments.assign(reinterpret_cast<const char*>(payload), length);

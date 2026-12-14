@@ -5,9 +5,15 @@
 #   PROVISION=1 scripts/run-conformance.sh   # the client provisions itself first (key kept in build/edge.key)
 #   OTA=1 scripts/run-conformance.sh         # the over-the-air update checks instead (server -ota, client --ota)
 #   MQTT=1 scripts/run-conformance.sh        # the checklist over MQTT (server -mqtt -mqtt-tcp, client --mqtt)
-#   RELIABILITY=1 scripts/run-conformance.sh # the reliability checks RC1-RC10 (server -reliability, client
-#                                            # --reliability --store build/rel-store, restarted after every exit)
+#   RELIABILITY=1 scripts/run-conformance.sh # the reliability checks RC1-RC10 (server -reliability; the server
+#                                            # adds --reliability --store DIR and restarts the client after every exit)
 #   RELIABILITY=1 MQTT=1 scripts/run-conformance.sh   # the same over MQTT
+#   COMPACT=1 scripts/run-conformance.sh     # the codec checks C1-C11 (server -compact), WebSocket only
+#   CODEC=json scripts/run-conformance.sh    # one pass in JSON v2 only (default: both codecs, one pass each)
+#   CODEC=compact scripts/run-conformance.sh # one pass in the compact codec only
+# One client binary, two builds: the server adds --codec json (the full build, host_client.cpp) or --codec compact
+# (the Lite build, host_lite.cpp) for each pass. RELIABILITY=1 runs JSON only unless CODEC is set: Lite keeps no
+# journal, so the reliability device exists only in the full build.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$ROOT/scripts/host-env.sh"
@@ -17,18 +23,24 @@ mkdir -p "$ROOT/build"
 "$CXX" $CXXFLAGS -DEDGE_TEST_HOOKS -I "$ROOT/src" -I "$ROOT/test/host" -I "$ARDUINOJSON_DIR" -I "$MBEDTLS_INC" \
   "$ROOT/src/edge/EdgeClient.cpp" "$ROOT/src/edge/EdgeReliability.cpp" "$ROOT/src/edge/EdgeOta.cpp" "$ROOT/src/edge/EdgeOtaManifest.cpp" \
   "$ROOT/test/host/HostWsTransport.cpp" "$ROOT/test/host/HostMqttTransport.cpp" "$ROOT/test/host/HostHttpClient.cpp" "$ROOT/test/host/HostOtaPlatform.cpp" \
-  "$ROOT/test/host/host_client.cpp" "$MBEDTLS_LIB" \
+  "$ROOT/test/host/host_client.cpp" "$ROOT/test/host/host_lite.cpp" "$MBEDTLS_LIB" \
   -o "$ROOT/build/host_client$EXE" $LIBS $MBEDTLS_LIBS
 (cd "$ROOT/conformance" && go build -o "$ROOT/build/edge-conformance$EXE" .)
 
-SERVER_ARGS=(-quick -addr "127.0.0.1:$PORT")
+# The server runs every check group once per codec (CODEC=both, the default: JSON v2, then compact) and starts the
+# client itself for each pass (-client), adding --codec and the pass's flags (--reliability --store DIR for the
+# reliability device, --profile/--compact-checks/--max-rx in the codec checks), and starting it again whenever it exits
+# with a code other than 0, like a board booting. CODEC=json runs one JSON pass without --codec (a client without the
+# flag works as before); CODEC=compact one compact pass (--codec compact: the Lite build).
+DEFAULT_CODEC=both
+[ -n "${RELIABILITY:-}" ] && DEFAULT_CODEC=json
+CODEC="${CODEC:-$DEFAULT_CODEC}"
+SERVER_ARGS=(-quick -addr "127.0.0.1:$PORT" -codec "$CODEC")
 [ -n "${OTA:-}" ] && SERVER_ARGS+=(-ota)
 [ -n "${RELIABILITY:-}" ] && SERVER_ARGS+=(-reliability)
+[ -n "${COMPACT:-}" ] && SERVER_ARGS+=(-compact)
 MQTT_PORT=$((PORT + 1))
 [ -n "${MQTT:-}" ] && SERVER_ARGS+=(-mqtt -mqtt-tcp "127.0.0.1:$MQTT_PORT")
-"$ROOT/build/edge-conformance$EXE" "${SERVER_ARGS[@]}" "$@" > "$ROOT/build/conformance.log" 2>&1 &
-SERVER=$!
-sleep 1
 CLIENT_ARGS=(--port "$PORT")
 [ -n "${MQTT:-}" ] && CLIENT_ARGS=(--port "$MQTT_PORT" --mqtt)
 if [ -n "${PROVISION:-}" ]; then
@@ -39,29 +51,15 @@ if [ -n "${OTA:-}" ]; then
   rm -rf "$ROOT/build/ota-state" && mkdir -p "$ROOT/build/ota-state"  # a fresh board: slot app0, empty NVS
   CLIENT_ARGS+=(--ota "$ROOT/build/ota-state" --seconds 300)
 fi
-if [ -n "${RELIABILITY:-}" ]; then
-  # A fresh board: empty store and test state. The client exits 137 at a crash fault, 3 on "restart", 4 after a
-  # factory reset; the loop starts it again like a board booting, until it exits 0 (close revoked or time limit).
-  rm -rf "$ROOT/build/rel-store" "$ROOT/build/rel-store.state"
-  CLIENT_ARGS+=(--reliability --store "$ROOT/build/rel-store" --seconds 3000)
-  ( set +e; : > "$ROOT/build/host_client.log"
-    while true; do
-      "$ROOT/build/host_client$EXE" "${CLIENT_ARGS[@]}" >> "$ROOT/build/host_client.log" 2>&1
-      code=$?
-      echo "[runner] client exited $code" >> "$ROOT/build/host_client.log"
-      [ $code -eq 0 ] && break
-    done ) &
-  CLIENT=$!
-else
-  "$ROOT/build/host_client$EXE" "${CLIENT_ARGS[@]}" > "$ROOT/build/host_client.log" 2>&1 &
-  CLIENT=$!
-fi
+# The reliability client exits 137 at a crash fault, 3 on "restart", 4 after a factory reset: the server starts it
+# again (each pass gets a fresh store directory from the server).
+[ -n "${RELIABILITY:-}" ] && CLIENT_ARGS+=(--seconds 3000)
+: > "$ROOT/build/host_client.log"
 set +e
-wait $SERVER
+"$ROOT/build/edge-conformance$EXE" "${SERVER_ARGS[@]}" -client "$ROOT/build/host_client$EXE ${CLIENT_ARGS[*]}" \
+  -client-log "$ROOT/build/host_client.log" "$@" > "$ROOT/build/conformance.log" 2>&1
 CODE=$?
-kill $CLIENT 2>/dev/null
 pkill -f "host_client$EXE" 2>/dev/null || taskkill //F //IM "host_client$EXE" >/dev/null 2>&1 || true
-wait $CLIENT 2>/dev/null
 set -e
 cat "$ROOT/build/conformance.log"
 echo "(client log: build/host_client.log)"

@@ -1,5 +1,8 @@
 // AgentRuntime Edge device library - protocol core.
 // SPDX-License-Identifier: MIT
+#include "EdgeConfig.h"
+// Full (JSON) build only: compiled when ArduinoJson is on the include path (EdgeConfig.h).
+#if EDGE_WITH_JSON
 #include "EdgeClient.h"
 
 #include <stdarg.h>
@@ -148,6 +151,16 @@ EdgeResource& EdgeResource::command(const char* name, const char* inputSchema, c
   c.tracking = options.tracking ? options.tracking : "";
   c.retry = options.retry ? options.retry : "";
   c.options.delivery = c.options.tracking = c.options.retry = nullptr;  // the copies above are used
+  // The required args, read once: a command missing one is refused invalid_args (not run). No other schema rule is
+  // checked on the device.
+  if (!c.schema.empty()) {
+    JsonDocument filter;
+    filter["required"] = true;
+    JsonDocument sd;
+    if (!deserializeJson(sd, c.schema, DeserializationOption::Filter(filter)))
+      for (JsonVariantConst k : sd["required"].as<JsonArrayConst>())
+        if (k.is<const char*>()) c.required.push_back(k.as<const char*>());
+  }
   _commands.push_back(c);
   return *this;
 }
@@ -792,6 +805,9 @@ void EdgeClient::loop() {
         hello["v"] = kProtocolVersion;
         hello["type"] = "hello";
         hello["fw"] = _fw;
+        // Heartbeat (compact protocol spec 5): the client pings; the relay applies the asked value within its limits.
+        if (_heartbeatAskS) hello["heartbeat_s"] = _heartbeatAskS;
+        hello["max_rx"] = _maxRx;
         // What this client is and supports (Phase 5), and its storage (reliability spec 2.1).
         JsonObject dev = hello["device"].to<JsonObject>();
         if (!_hardwareId.empty()) dev["hardware_id"] = _hardwareId;
@@ -813,7 +829,19 @@ void EdgeClient::loop() {
         dev["storage"] = serialized(storageHealthJson());
         _healthEverSent = false;  // the hello carries the storage block
         if (_ext) _ext->hello(hello.as<JsonObject>(), dev, feats);
-        hello["capabilities"] = serialized(capabilityDocument());
+        if (_profile) {
+          // A published profile replaces the capability document (compact protocol spec 2.5).
+          static const char hex[] = "0123456789abcdef";
+          char h[17];
+          for (int i = 0; i < 8; ++i) h[2 * i] = hex[_profile->hash[i] >> 4], h[2 * i + 1] = hex[_profile->hash[i] & 15];
+          h[16] = 0;
+          JsonObject pr = hello["profile"].to<JsonObject>();
+          pr["number"] = _profile->number;
+          pr["version"] = _profile->version;
+          pr["hash"] = h;
+        } else {
+          hello["capabilities"] = serialized(capabilityDocument());
+        }
         status(EdgeStatus::Connected);
         if (!send(hello)) dropConnection();
       } else if (now - _phaseAt >= kConnectTimeoutMs) {
@@ -825,9 +853,15 @@ void EdgeClient::loop() {
     case Phase::Ready:
       if (!_t.connected()) {
         handleDisconnect(0);
-      } else if (!_t.ownsKeepalive() && now - _lastRx >= kIdleTimeoutMs) {
+      } else if (!_t.ownsKeepalive() && now - _lastRx >= (_phase == Phase::Ready ? _heartbeatMs + kHeartbeatSlackMs : kIdleTimeoutMs)) {
         log("no frame from the server for %lu ms; reconnecting", (unsigned long)(now - _lastRx));
         dropConnection();
+      } else if (_phase == Phase::Ready && !_t.ownsKeepalive() && now - _lastRx >= _heartbeatMs && !_pingSent) {
+        // The relay sends no pings: after H without a frame the client pings, and the pong (or any frame) answers.
+        JsonDocument ping;
+        ping["v"] = kProtocolVersion;
+        ping["type"] = "ping";
+        _pingSent = send(ping);
       } else if (_phase == Phase::Hello && now - _phaseAt >= kConnectTimeoutMs) {
         log("no welcome; reconnecting");
         dropConnection();
@@ -988,6 +1022,12 @@ void EdgeClient::handleDisconnect(int httpStatus) {
   _closeReason.clear();
   _closeHint = false;
   scheduleRetry();
+  if (_profileRefused) {
+    _profileRefused = false;
+    _waitMs = kProfileRefusalMinMs + _t.random32() % (kProfileRefusalMinMs + 1);
+    log("profile refused: reconnecting in %lu ms", (unsigned long)_waitMs);
+    return;
+  }
   if (retryAfter) {
     // A draining router answers 503 with Retry-After: wait that long, at most 60 s.
     _waitMs = retryAfter < kRetryAfterMaxMs ? retryAfter : kRetryAfterMaxMs;
@@ -1023,6 +1063,7 @@ void EdgeClient::handleText(const char* data, size_t len) {
     return;
   }
   _lastRx = now;
+  _pingSent = false;
   const char* type = d["type"].as<const char*>();
   if (!type) return;
 
@@ -1074,6 +1115,15 @@ void EdgeClient::handleText(const char* data, size_t len) {
     // An error naming an outbox record: transient refusals keep the record for a resend (section 2.3).
     if (id && *id && handleRecordError(id, code ? code : "", d["retry_after_ms"].as<uint32_t>())) return;
     log("server error %s: %s", code ? code : "?", d["message"].as<const char*>() ? d["message"].as<const char*>() : "");
+    if (_phase == Phase::Hello && code &&
+        (!strcmp(code, "unknown_profile") || !strcmp(code, "profile_mismatch") || !strcmp(code, "profile_not_allowed"))) {
+      // The platform refused the hello's profile (compact protocol spec 2.6): the firmware or the profile must change,
+      // so the next attempt waits 150-300 s; the client does not stop for good.
+      _profileRefused = true;
+      _lastError = code;
+      status(EdgeStatus::InvalidCapabilities, code);
+      return;
+    }
     status(EdgeStatus::ServerError, code ? code : "");
   } else if (!strcmp(type, "close")) {
     const char* reason = d["reason"].as<const char*>();
@@ -1110,6 +1160,9 @@ void EdgeClient::handleWelcome(JsonDocument& d) {
   if (d["accepted"].is<JsonObjectConst>()) _accepted.set(d["accepted"]);
   if (d["pending"].is<JsonObjectConst>()) _pending.set(d["pending"]);
   if (d["unavailable"].is<JsonObjectConst>()) _unavailable.set(d["unavailable"]);
+  // The heartbeat the relay applied (compact protocol spec 5); 0 or absent: the default.
+  uint32_t hb = d["heartbeat_s"].as<uint32_t>();
+  _heartbeatMs = (hb ? hb : kHeartbeatDefaultS) * 1000u;
   JsonVariantConst lim = d["limits"];
   if (lim.is<JsonObjectConst>()) {
     if (lim["events_per_s"].as<uint32_t>()) _eventsPerS = lim["events_per_s"].as<uint32_t>();
@@ -1353,6 +1406,13 @@ void EdgeClient::handleCommand(const Queued& q) {
     sendAnswer(f);
     return;
   }
+  // 6b. Required args (the input schema's "required" list): refused, not run.
+  for (const std::string& req : c->required) {
+    if (d["args"].as<JsonObjectConst>()[req.c_str()].isNull()) {
+      sendRefusal(id, "invalid_args", ("missing required field " + req).c_str());
+      return;
+    }
+  }
   if (journal) {
     runJournaled(d, r, c, id, seq, k);
     return;
@@ -1383,9 +1443,9 @@ void EdgeClient::handleCommand(const Queued& q) {
   std::string frame;
   serializeJson(a, frame);
   if (frame.size() > kMaxFrameBytes) {
-    a.remove("result");
-    a["status"] = "failed";
-    a["error"] = "result_too_large";
+    // Too large for a frame: answered without the result, as the journal path does (compact protocol spec 3.5.4).
+    a["result"] = nullptr;
+    a["result_truncated"] = true;
     frame.clear();
     serializeJson(a, frame);
   }
@@ -1656,3 +1716,5 @@ void EdgeClient::log(const char* fmt, ...) {
   va_end(ap);
   _log(buf);
 }
+
+#endif  // EDGE_WITH_JSON

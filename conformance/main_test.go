@@ -109,7 +109,7 @@ func TestBadClientFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := config{addr: ln.Addr().String(), key: "are_ep_t_k", endpointID: "ep_t", path: "/v1/edge/connect",
-		pingInterval: time.Second, soak: time.Second, firstWait: 5 * time.Second, eventWait: time.Second,
+		soak: time.Second, firstWait: 5 * time.Second, eventWait: time.Second,
 		revokeWait: time.Second, burstMin: 50}
 	s := newSession(cfg)
 	done := make(chan int)

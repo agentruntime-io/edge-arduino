@@ -1,6 +1,11 @@
 // The demo device (relay + button + state) on the desktop, using the real protocol core over HostWsTransport.
 // It runs against the conformance server:
 //   build/host_client --host 127.0.0.1 --port 8787 --key are_ep_conformance_localtest
+// The conformance server starts it itself (-client) and adds the pass's flags (PORTING.md section 4): --codec json
+// runs this file's device on the full build (JSON v2), --codec compact the same device on the Lite build
+// (host_lite.cpp). --compact-checks adds resource "types" (echo, mixed, big), --profile N announces profile N
+// (901: conformance/profile_901.json, test/host/profile_901.h) instead of the capability document, --profile-hash HEX
+// sends that hash instead of the pinned one, and --max-rx N says max_rx N in hello.
 // or, provisioning itself first (the key is kept in --key-file across runs, like NVS across boots):
 //   build/host_client --provision arp_pk_conformance_localtest --hardware-id AA:BB:CC:DD:EE:01 --key-file build/edge.key
 // After every welcome it reports its state and presses the button once; it applies a desired relay state; after the
@@ -26,6 +31,8 @@
 #include "HostWsTransport.h"
 #include "edge/EdgeClient.h"
 #include "edge/EdgeOta.h"
+#include "host_device.h"
+#include "profile_901.h"
 
 // The published TEST key "a" of test/vectors/ota_vectors.json (the conformance server signs with it).
 static const char kTestSigningKey[] = "-----BEGIN PUBLIC KEY-----\n"
@@ -317,29 +324,46 @@ static int runReliability(const std::string& host, int port, const std::string& 
 }
 
 int main(int argc, char** argv) {
-  std::string host = "127.0.0.1", key = "are_ep_conformance_localtest";
+  HostClientOptions o;
   std::string provisionKey, hardwareId = "AA:BB:CC:DD:EE:01", keyFile = "build/edge.key";
-  int port = 8787, seconds = 4000;
-  bool burst = true;
-  std::string otaDir, storeDir;
-  bool mqtt = false, reliability = false;
-  for (int i = 1; i < argc; ++i) {
+  std::string otaDir, storeDir, codec = "json";
+  bool mqtt = false;
+  for (int i = 1; i < argc; ++i) {  // unknown flags are ignored (PORTING.md section 4)
     std::string a = argv[i];
-    if (a == "--host" && i + 1 < argc) host = argv[++i];
-    else if (a == "--port" && i + 1 < argc) port = atoi(argv[++i]);
-    else if (a == "--key" && i + 1 < argc) key = argv[++i];
-    else if (a == "--seconds" && i + 1 < argc) seconds = atoi(argv[++i]);
-    else if (a == "--no-burst") burst = false;
+    if (a == "--host" && i + 1 < argc) o.host = argv[++i];
+    else if (a == "--port" && i + 1 < argc) o.port = atoi(argv[++i]);
+    else if (a == "--key" && i + 1 < argc) o.key = argv[++i];
+    else if (a == "--seconds" && i + 1 < argc) o.seconds = atoi(argv[++i]);
+    else if (a == "--no-burst") o.burst = false;
     else if (a == "--provision" && i + 1 < argc) provisionKey = argv[++i];
     else if (a == "--hardware-id" && i + 1 < argc) hardwareId = argv[++i];
     else if (a == "--key-file" && i + 1 < argc) keyFile = argv[++i];
     else if (a == "--ota" && i + 1 < argc) otaDir = argv[++i];
     else if (a == "--mqtt") mqtt = true;  // MQTT over TCP (conformance server -mqtt -mqtt-tcp)
-    else if (a == "--reliability") reliability = true;  // the conformance server's -reliability device
+    else if (a == "--reliability") o.reliability = true;  // the conformance server's -reliability device
     else if (a == "--store" && i + 1 < argc) storeDir = argv[++i];
+    else if (a == "--codec" && i + 1 < argc) codec = argv[++i];  // json (this file) or compact (host_lite.cpp)
+    else if (a == "--compact-checks") o.compactChecks = true;
+    else if (a == "--profile" && i + 1 < argc) o.profile = atoi(argv[++i]);
+    else if (a == "--profile-hash" && i + 1 < argc) o.profileHash = argv[++i];
+    else if (a == "--max-rx" && i + 1 < argc) o.maxRx = atoi(argv[++i]);
   }
+  setvbuf(stdout, nullptr, _IONBF, 0);  // the server keeps the output in -client-log
+  if (codec == "compact") {
+    if (mqtt || !otaDir.empty() || !provisionKey.empty())
+      printf("[client] --codec compact: the Lite build runs over the WebSocket with its key (no MQTT, OTA or provisioning)\n");
+    return runLite(o);
+  }
+  if (codec != "json") {
+    printf("[client] unknown codec %s (json or compact)\n", codec.c_str());
+    return 2;
+  }
+  const std::string& host = o.host;
+  const std::string& key = o.key;
+  int port = o.port, seconds = o.seconds;
+  bool burst = o.burst;
   if (!otaDir.empty()) return runOta(otaDir, host, port, key, seconds);
-  if (reliability) return runReliability(host, port, key, mqtt, storeDir.empty() ? "build/rel-store" : storeDir, seconds);
+  if (o.reliability) return runReliability(host, port, key, mqtt, storeDir.empty() ? "build/rel-store" : storeDir, seconds);
 
   HostWsTransport wsTransport;
   HostMqttTransport mqttTransport;
@@ -351,7 +375,7 @@ int main(int argc, char** argv) {
   bool relayOn = false;
   auto& relay = edge.device("relay1", "Living room switch");
   relay.command(
-      "set_relay", R"({"type":"object","properties":{"on":{"type":"boolean"}},"required":["on"],"additionalProperties":false})",
+      "set_relay", HostSchemas::kSetRelay,
       "undoable",
       [&](JsonObject args, JsonObject result) {
         relayOn = args["on"].as<bool>();  // set, not toggle: safe to repeat
@@ -360,13 +384,52 @@ int main(int argc, char** argv) {
         return true;
       },
       "Turn the relay on or off");
-  relay.event("button_pressed", R"({"type":"object","properties":{"count":{"type":"integer"}}})");
-  relay.state(R"({"type":"object","properties":{"relay":{"type":"boolean"}}})");
+  relay.event("button_pressed", HostSchemas::kButton);
+  relay.state(HostSchemas::kRelayState);
   relay.onDesired([&](JsonObject desired, JsonObject) {
     if (desired["relay"].is<bool>()) relayOn = desired["relay"].as<bool>();  // apply; the library then reports it
     printf("[client] desired relay=%s\n", relayOn ? "true" : "false");
     return true;
   });
+  if (o.compactChecks) {
+    // Resource "types" of the codec checks (PORTING.md section 4), declared after relay1: echo, mixed, big.
+    auto& types = edge.device("types", "Codec check commands");
+    types.command("echo", HostSchemas::kEcho, "read_only", [](JsonObject args, JsonObject result) {
+      // A missing b (required by the schema) is refused invalid_args by the library before this runs.
+      for (JsonPair kv : args) result[kv.key()] = kv.value();
+      return true;
+    });
+    types.command("mixed", HostSchemas::kMixed, "read_only", [](JsonObject, JsonObject result) {
+      result["n"] = 1;
+      result["note"] = "mixed";
+      return true;
+    });
+    types.command("big", HostSchemas::kBig, "read_only", [](JsonObject args, JsonObject result) {
+      // `bytes` characters, larger than the frame cap. ArduinoJson keeps strings up to 65,535 bytes, so they go in
+      // pieces of 32 KB: "data", then "data_2", "data_3" (the result is never sent whole either way).
+      size_t left = (size_t)(args["bytes"] | 0);
+      for (int part = 1; left > 0; ++part) {
+        size_t n = left < 32768 ? left : 32768;
+        result[part == 1 ? std::string("data") : "data_" + std::to_string(part)] = std::string(n, 'x');
+        left -= n;
+      }
+      return true;
+    });
+  }
+  // --profile N: hello announces the profile instead of the capability document (the declarations stay, for
+  // dispatch by name). 901 is the server's test profile; any other number goes with the hash given (or zeros).
+  static EdgeProfileRef profile{0u, 1u, {0}};
+  if (o.profile) {
+    if (o.profile == 901) profile = Conformance901::kProfile;
+    profile.number = (uint32_t)o.profile;
+    if (o.profile == 902) parseHash8(Conformance901::kHash902, profile.hash);
+    if (!o.profileHash.empty() && !parseHash8(o.profileHash, profile.hash)) {
+      printf("[client] --profile-hash wants 16 hex characters\n");
+      return 2;
+    }
+    edge.useProfile(profile);
+  }
+  if (o.maxRx > 0) edge.setMaxRx((uint32_t)o.maxRx);
 
   int presses = 0;
   bool burstDone = !burst;

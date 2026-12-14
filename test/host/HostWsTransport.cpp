@@ -182,6 +182,10 @@ bool HostWsTransport::sendFrame(uint8_t opcode, const char* data, size_t len) {
 
 bool HostWsTransport::sendText(const char* data, size_t len) { return _open && sendFrame(0x1, data, len); }
 
+bool HostWsTransport::sendBinary(const uint8_t* data, size_t len) {
+  return _open && sendFrame(0x2, reinterpret_cast<const char*>(data), len);
+}
+
 void HostWsTransport::close() {
   if (_sock != -1) closesock((sock_t)_sock);
   _sock = -1;
@@ -219,6 +223,11 @@ void HostWsTransport::poll() {
   }
 }
 
+void HostWsTransport::deliver(uint8_t op, const std::string& payload) {
+  if (op == 0x1 && _onText) _onText(_textCtx, payload.data(), payload.size());
+  if (op == 0x2 && _onBin) _onBin(_binCtx, reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
+}
+
 void HostWsTransport::parseFrames() {
   // Parse complete frames (server frames are not masked).
   for (;;) {
@@ -244,18 +253,20 @@ void HostWsTransport::parseFrames() {
     _rx.erase(0, hdr + (size_t)len);
     switch (op) {
       case 0x1:
+      case 0x2:
         if (fin) {
-          if (_onText) _onText(_textCtx, payload.data(), payload.size());
+          deliver(op, payload);
         } else {
           _fragments = payload;
+          _fragOp = op;
         }
         break;
       case 0x0:
         _fragments += payload;
-        if (fin && _onText) {
+        if (fin) {
           std::string whole;
           whole.swap(_fragments);
-          _onText(_textCtx, whole.data(), whole.size());
+          deliver(_fragOp, whole);
         }
         break;
       case 0x8:

@@ -20,11 +20,11 @@ Documentation: [Devices overview](https://docs.agentruntime.io/devices/overview)
 
 | Board | Adapter | State |
 |---|---|---|
-| ESP32 (Arduino-ESP32 core 4.0.0; also run with 3.3.12) | `EdgeEsp32Transport` (WiFiClientSecure + arduinoWebSockets) | Protocol v2 compiles with core 4.0.0 (`esp32:esp32:esp32`): `examples/RelayButton` 1,258,016 bytes flash (96% of the default 1.25 MB app partition), 51,660 bytes static RAM; `ReliableDispenser` 1,259,320 / 51,692; `ProvisionedRelay` 1,294,984 (98%) / 53,060. `OtaRelay` (1.32 MB) needs the "Minimal SPIFFS" partition scheme. 0.2.0 ran against production in Espressif QEMU (core 3.3.12); not yet run on a physical board |
-| ESP32 over MQTT (same core) | `EdgeEsp32MqttTransport` (ESP-IDF esp-mqtt, MQTT over secure WebSocket) | `examples/MqttSleepySensor` compiles (`esp32:esp32:esp32`): 1,206,316 bytes flash, 51,604 bytes static RAM. Passes the conformance checklist and the reliability checks over MQTT with the host client (`MQTT=1 scripts/run-conformance.sh`); not yet run on a board, and MQTT is not yet switched on at `router.agentruntime.io` |
-| Raspberry Pi Pico W (RP2040; Arduino-Pico core 6.5.0, other versions untested) | `EdgePicoTransport` (BearSSL WiFiClientSecure + arduinoWebSockets) | Compiled, not yet run on hardware. `examples/PicoWRelayButton` (with the LittleFS store) compiles (`rp2040:rp2040:rpipicow`): 558,180 bytes flash, 73,804 bytes static RAM |
-| Raspberry Pi Pico 2 W (RP2350, Arm; Arduino-Pico core 6.5.0) | `EdgePicoTransport` | Compiled, not yet run on hardware. `rp2040:rp2040:rpipico2w`: 538,676 bytes flash, 76,304 bytes static RAM. RISC-V mode (`arch=riscv`): 599,360 bytes flash, 91,812 bytes static RAM, compile check only |
-| ESP8266 (ESP-12E/F: NodeMCU, Wemos D1 mini; ESP8266 Arduino core 3.1.2) | `EdgeEsp8266Transport` (BearSSL WiFiClientSecure + arduinoWebSockets) | Compiled, not yet run on hardware. `examples/ESP8266RelayButton` (with the LittleFS store) compiles (`esp8266:esp8266:nodemcuv2`): 478,340 bytes code in flash, 37,552 bytes static RAM (of 80 KB). WebSocket only: no MQTT, no over-the-air updates, no `beginProvisioned()` |
+| ESP32 (Arduino-ESP32 core 4.0.0; also run with 3.3.12) | `EdgeEsp32Transport` (WiFiClientSecure + arduinoWebSockets) | Full build with core 4.0.0 (`esp32:esp32:esp32`): `examples/RelayButton` 1,263,156 bytes flash (96% of the default 1.25 MB app partition), 51,692 bytes static RAM. Use the "Minimal SPIFFS" partition scheme (1.9 MB app) for the full build: `RelayButton` 64%, `ReliableDispenser` 1,264,448 (64%), `ProvisionedRelay` 1,300,004 (66%), `OtaRelay` 1,329,620 (67%). The Lite build (`examples/LiteRelayButton`, 1,157,736, 88%) fits the default partition, also on the ESP32-C3. 0.2.0 ran against production in Espressif QEMU (core 3.3.12); not yet run on a physical board |
+| ESP32 over MQTT (same core) | `EdgeEsp32MqttTransport` (ESP-IDF esp-mqtt, MQTT over secure WebSocket) | `examples/MqttSleepySensor` compiles (`esp32:esp32:esp32`, Minimal SPIFFS): 1,211,116 bytes flash, 51,628 bytes static RAM. Passes the conformance checklist and the reliability checks over MQTT with the host client (`MQTT=1 scripts/run-conformance.sh`); not yet run on a board, and MQTT is not yet switched on at `router.agentruntime.io` |
+| Raspberry Pi Pico W (RP2040; Arduino-Pico core 6.5.0, other versions untested) | `EdgePicoTransport` (BearSSL WiFiClientSecure + arduinoWebSockets) | Compiled, not yet run on hardware. `examples/PicoWRelayButton` (with the LittleFS store) compiles (`rp2040:rp2040:rpipicow`): 561,852 bytes flash, 73,836 bytes static RAM (Lite: 472,512 / 78,076) |
+| Raspberry Pi Pico 2 W (RP2350, Arm; Arduino-Pico core 6.5.0) | `EdgePicoTransport` | Compiled, not yet run on hardware. `rp2040:rp2040:rpipico2w`: 542,396 bytes flash, 76,336 bytes static RAM. RISC-V mode (`arch=riscv`): 603,396 bytes flash, 91,844 bytes static RAM, compile check only |
+| ESP8266 (ESP-12E/F: NodeMCU, Wemos D1 mini; ESP8266 Arduino core 3.1.2) | `EdgeEsp8266Transport` (BearSSL WiFiClientSecure + arduinoWebSockets) | Compiled, not yet run on hardware. `examples/ESP8266RelayButton` (with the LittleFS store) compiles (`esp8266:esp8266:nodemcuv2`): 482,380 bytes code in flash, 37,760 bytes static RAM (of 80 KB); Lite 384,428 / 36,468 and no protocol heap. WebSocket only: no MQTT, no over-the-air updates, no `beginProvisioned()` |
 | Anything else | Write an `EdgeTransport` ([PORTING.md](PORTING.md)) | |
 
 ## Quick start (ESP32, Pico W, Pico 2 W, ESP8266)
@@ -85,6 +85,65 @@ void loop() {
 
 A workflow step then calls the `devices` tools: `device_command` with `set_relay {"on": true}` switches the relay and
 returns the device's answer; a device trigger on `button_pressed` starts a workflow.
+
+## Lite build: compact protocol, small boards
+
+`#include <AgentRuntimeEdgeLite.h>` instead of `AgentRuntimeEdge.h` gives the Lite build: the compact binary protocol
+(`op u8, len u16` frames, numbered resources, commands and events, typed values), the device-driven heartbeat, commands
+with dedupe and recheck answers, plain and desired state, and acknowledged events kept in RAM. It is header-only and
+uses no ArduinoJson: a sketch that includes only this header compiles and links no JSON code
+(`scripts/compile-boards.sh` fails a Lite build whose linker map names ArduinoJson). It does not have the persistent
+journal and outbox, OTA, MQTT, provisioning or key rotation; a command the platform tracks in a journal is refused
+`journal_required` and never executed. Use the full build for those.
+
+Two ways to describe the device:
+
+- **Profile mode** (`examples/LiteRelayButton`). Publish a profile in the Console (**Devices > Profiles**) and download
+  its Arduino header. The board sends only the profile's number, version and an 8-byte hash; field names never go
+  over the air and values are fixed-width where the fields allow it.
+
+  ```cpp
+  #include <AgentRuntimeEdgeLite.h>
+  #include "relay_button_profile.h"   // generated from the published profile
+  namespace P = RelayButton::Relay1;
+  AgentRuntimeEdgeLite edge;
+  // setup():
+  edge.useProfile(RelayButton::kProfile);
+  edge.onCommand(P::index, P::SetRelay::id, [](const EdgeArgs& a, EdgeResult& r) {
+    r.set(P::SetRelay::Result::Relay, a.getBool(P::SetRelay::On));
+    return true;
+  });
+  edge.begin(EDGE_KEY);               // loop(): edge.loop();
+  ```
+
+- **Dynamic mode** (`examples/LiteDynamicRelay`). Describe resources in the sketch with JSON Schema strings, as in the
+  full build; values travel as CBOR maps with text keys. **Save as profile** in the Console turns a described device
+  into a profile.
+
+Nested fields (arrays, objects, `any`) are read and written as CBOR items: `EdgeArgs::getRaw()` gives a field's
+encoded item and `EdgeFields::setRaw()` writes one (CBOR-encoded values only; a fixed value refuses it). A command
+whose result does not fit the handler's buffer or a frame is answered `result_truncated`, without the result; a
+command missing a required field of its profile is refused `invalid_args` and not run.
+
+Sizes are set at compile time with `#define`s placed before the `#include` (`src/edge/lite/EdgeLiteConfig.h`:
+resources, commands, events, the receive and send buffers, the RAM outbox, the answer window, the handler's result
+buffer). The settings are part
+of the class's link name, so two files built with different settings fail to link instead of misbehaving.
+
+Sizes of `examples/LiteRelayButton` next to the full build's relay example, same cores and libraries (compiled, not
+yet run on a board):
+
+| Board | Full build: flash / static RAM | Lite: flash / static RAM |
+|---|---|---|
+| ESP32 (`esp32:esp32:esp32`, default partition) | 1,263,156 (96%) / 51,692 | 1,157,736 (88%) / 56,196 |
+| ESP32-C3 (default partition) | does not fit (1,354,777 on Minimal SPIFFS) | 1,243,309 (94%) / 45,172 |
+| Raspberry Pi Pico W | 561,852 / 73,836 | 472,512 / 78,076 |
+| ESP8266 (NodeMCU), code in flash / RAM | 482,380 / 37,760 | 384,428 / 36,468 |
+
+Lite keeps its buffers in static RAM and allocates nothing after `begin()`. The full build allocates about 11 KB on
+the heap at run time, so Lite leaves more free heap even where its static RAM is higher. Over the air, Lite's hello is
+94 bytes (733 in JSON), a command 25 and its ack 12 (154 and 92), and an idle connection costs about 138 KB a day
+(the device pings after two minutes of silence).
 
 ## Upgrading from 0.1.x
 
@@ -361,6 +420,8 @@ out of the welcome with error `unsupported_transport`.
 | `edge.beginProvisioned(provisioningKey, host, port)` (ESP32) | Use the key stored in NVS, else trade the provisioning key for one once (see above) |
 | `edge.forgetStoredKey()`, `edge.hasKey()`, `edge.enrollmentPending()` | Provisioning state |
 | `edge.setKey(key)`, `edge.setFirmwareVersion(fw)`, `edge.end()` | With a key store, `setKey()` also stores the key |
+| `edge.setHeartbeat(seconds)`, `edge.heartbeatMs()` | The board pings after this long without a frame from the platform (the platform keeps it within 30-240 s; default 120) and reconnects after another 30 s of silence. Battery boards ask for more |
+| `edge.useProfile(Gen::kProfile)` | Announce a published profile (number, version, hash from its generated header) instead of the capability document. Declare the same resources and commands with `device()` as before; they no longer go over the air (see `profiles/`) |
 | `edge.useKeyStore(store)` (before `begin(key)`), `edge.rotatesKeys()` | Automatic key rotation for a compiled-in key (see above) |
 | `edge.enableOta(product, publicKeyPem, securityVersion)` (ESP32) | Signed over-the-air updates (see above); other boards: `EdgeClient::enableOta(…, platform)` with an `EdgeOtaPlatform` |
 | `edge.addOtaKey(pem)`, `edge.onOta(cb, retryAfterS = 900)`, `edge.ota()` | Second trusted key; defer offers; state (`ota()->phase()`, `securityVersion()`) |

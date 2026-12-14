@@ -1,0 +1,86 @@
+// AgentRuntime Edge Lite - device profiles (compact protocol spec section 2).
+// SPDX-License-Identifier: MIT
+//
+// A profile is published in the cloud; its generated header (Console "Download Arduino header", or
+// `agentruntime edge profile code <slug>@<version> --lang arduino`) defines kProfile: the profile's number, version
+// and wire hash, plus a constant table of its resources, commands, events and typed fields. The library reads the
+// table to number frames and to encode and decode typed values (fixed or CBOR, spec 6.5 S2). Everything here is
+// constant data in flash.
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+// Field types of a profile (spec 2.3).
+enum EdgeFieldType : uint8_t {
+  EdgeT_Bool = 1,
+  EdgeT_I8,
+  EdgeT_I16,
+  EdgeT_I32,
+  EdgeT_I64,
+  EdgeT_U8,
+  EdgeT_U16,
+  EdgeT_U32,
+  EdgeT_U64,
+  EdgeT_F32,
+  EdgeT_F64,
+  EdgeT_Str,
+  EdgeT_Bytes,
+  EdgeT_Enum,
+  EdgeT_Int,    // int without a width (CBOR only)
+  EdgeT_Uint,   // uint without a width (CBOR only)
+  EdgeT_Float,  // float without a width (CBOR only)
+  EdgeT_Array,
+  EdgeT_Object,
+  EdgeT_Any,
+};
+
+static const uint8_t kEdgeFieldRequired = 1;
+
+// One typed field: its number, type, flags (kEdgeFieldRequired), the largest string or bytes length, and its name.
+struct EdgeFieldSpec {
+  uint8_t n;
+  uint8_t type;
+  uint8_t flags;
+  uint8_t maxLen;
+  const char* name;
+};
+
+// A value (args, result, payload, state): its fields in ascending number and its encoding.
+struct EdgeValueSpec {
+  const EdgeFieldSpec* fields;
+  uint8_t count;
+  uint8_t fixed;  // 1: fixed positional encoding, 0: CBOR map keyed by field number
+};
+
+struct EdgeCommandSpec {
+  uint8_t id;
+  const char* name;
+  EdgeValueSpec args;
+  EdgeValueSpec result;
+};
+
+struct EdgeEventSpec {
+  uint8_t id;
+  const char* name;
+  EdgeValueSpec fields;
+};
+
+struct EdgeResourceSpec {
+  uint8_t index;
+  const char* key;
+  const EdgeCommandSpec* commands;
+  uint8_t commandCount;
+  const EdgeEventSpec* events;
+  uint8_t eventCount;
+  EdgeValueSpec state;
+};
+
+// The profile a firmware was built against. number, version and hash go in hello; resources is the table.
+struct EdgeProfileRef {
+  uint32_t number;
+  uint16_t version;
+  uint8_t hash[8];
+  const EdgeResourceSpec* resources = nullptr;
+  uint8_t resourceCount = 0;
+};

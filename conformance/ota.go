@@ -299,16 +299,11 @@ func (s *session) executeOTA(ln net.Listener) (code int) {
 		return 2
 	}
 	srv.fw = &firmwareServer{key: cfg.key, images: map[string][]byte{}, dropFirst: true}
-	httpSrv := &http.Server{Handler: srv}
-	go func() {
-		if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
-			fmt.Fprintln(os.Stderr, "server:", err)
-			os.Exit(2)
-		}
-	}()
-	defer httpSrv.Close()
-	fmt.Printf("Edge conformance server: over-the-air updates\n  URL: ws://%s%s\n  key: %s\n  signing key id: %s (test key a)\n\nStart the client now.\n\n",
-		ln.Addr(), cfg.path, cfg.key, signer.keyID)
+	stop := s.serve(ln)
+	defer stop()
+	fmt.Printf("Edge conformance server: over-the-air updates%s\n  URL: ws://%s%s\n  key: %s\n  signing key id: %s (test key a)\n\nStart the client now.\n\n",
+		s.codecTitle(), ln.Addr(), cfg.path, cfg.key, signer.keyID)
+	s.startClient()
 
 	// O1. hello with the ota block.
 	c1 := checks[0]

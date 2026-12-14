@@ -1,0 +1,31 @@
+{
+  "name": "Relay with button",
+  "description": "One relay and one push button: the library's relay examples.",
+  "resources": [
+    {
+      "index": 0,
+      "key": "relay1",
+      "name": "Relay",
+      "commands": [
+        {
+          "id": 1,
+          "name": "set_relay",
+          "class": "undoable",
+          "args": [{"n": 1, "name": "on", "type": "bool", "required": true, "description": "true switches the relay on"}],
+          "result": [{"n": 1, "name": "relay", "type": "bool"}],
+          "description": "Switch the relay on or off",
+          "ui": {"control": "toggle"}
+        }
+      ],
+      "events": [
+        {
+          "id": 1,
+          "name": "button_pressed",
+          "fields": [{"n": 1, "name": "count", "type": "uint16", "description": "Presses since the board started"}],
+          "description": "The button was pressed"
+        }
+      ],
+      "state": {"fields": [{"n": 1, "name": "relay", "type": "bool"}]}
+    }
+  ]
+}

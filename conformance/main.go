@@ -1,10 +1,13 @@
 // Command edge-conformance is a local test server for AgentRuntime Edge device clients. It speaks the cloud side of
 // the Edge protocol (version 2) on localhost, accepts one test key, and runs the ten checks of the conformance
-// checklist (PORTING.md section 4) against the client that connects, printing PASS or FAIL for each.
+// checklist (PORTING.md section 4) against the client that connects, printing PASS or FAIL for each. It speaks both
+// codecs, JSON v2 and the compact binary codec (codec.go), and by default runs every group once in each.
 //
-//	go run . -quick                 # short soak and waits, for a desk run
-//	go run .                        # the full checklist: an hour of pings
-//	go run . -reliability -quick    # the reliability checks RC1-RC10 (reliability.go) instead
+//	go run . -quick -client "../build/host_client --port 8787"    # both codecs, the server starts the client
+//	go run . -quick -codec json                  # one pass in JSON; start the client yourself
+//	go run .                                     # the full checklist: an hour of soak
+//	go run . -reliability -quick                 # the reliability checks RC1-RC10 (reliability.go) instead
+//	go run . -compact -quick                     # the codec checks C1-C11 (compact.go) instead
 //
 // Point the client at ws://<addr>/v1/edge/connect with the key printed at start (or -key).
 package main
@@ -43,35 +46,43 @@ const (
 	replayBurst   = 50.0
 	eventWindow   = 8
 	stateInterval = time.Second
-	pongDeadline  = 10 * time.Second
 	ackDeadline   = 10 * time.Second
 )
 
 type config struct {
 	addr, key, endpointID, path string
-	pingInterval, soak          time.Duration
+	soak                        time.Duration
 	firstWait, eventWait        time.Duration
 	revokeWait                  time.Duration
 	burstMin                    int
 	command, args               string
 	tlsCert, tlsKey             string
 	provisioningKey             string
-	ota                         bool          // run the over-the-air update checks (ota.go) instead of the checklist
-	reliability                 bool          // run the reliability checks RC1-RC10 (reliability.go) instead of the checklist
-	outage                      time.Duration // -reliability: how long RC2 keeps the client offline
-	mqtt                        bool          // serve MQTT over WebSocket at mqttPath (mqtt.go) instead of the WebSocket path
-	mqttTCP                     string        // -mqtt: also a plain MQTT TCP listener on this address (host test client)
+	ota                         bool           // run the over-the-air update checks (ota.go) instead of the checklist
+	reliability                 bool           // run the reliability checks RC1-RC10 (reliability.go) instead of the checklist
+	outage                      time.Duration  // -reliability: how long RC2 keeps the client offline
+	mqtt                        bool           // serve MQTT over WebSocket at mqttPath (mqtt.go) instead of the WebSocket path
+	mqttTCP                     string         // -mqtt: also a plain MQTT TCP listener on this address (host test client)
+	compact                     bool           // run the codec checks C1-C11 (compact.go) instead of the checklist
+	codec                       string         // json, compact or both (passes.go); in a pass: the codec it expects
+	codecFlag                   bool           // pass --codec to the client (not with an explicit -codec json)
+	client                      string         // the client command line the server starts for every pass (passes.go)
+	clientLog                   string         // where the started client's output goes
+	heartbeat                   int            // seconds: applied whatever the client asks (0: clamp its heartbeat_s)
+	hbDefault, hbMin, hbMax     int            // the heartbeat limits (compact protocol spec 5)
+	c9Heartbeat                 time.Duration  // -compact: the heartbeat C9 applies (30 s)
+	launcher                    clientLauncher // starts and stops the client of a pass (nil: the operator does)
 }
 
 func main() {
 	var cfg config
-	quick := flag.Bool("quick", false, "short run: 2 s pings, 20 s soak, 30 s event wait, 15 s revoke wait")
+	quick := flag.Bool("quick", false, "short run: 5 s heartbeat, 20 s soak, 30 s event wait, 15 s revoke wait")
 	flag.StringVar(&cfg.addr, "addr", "127.0.0.1:8787", "listen address")
 	flag.StringVar(&cfg.key, "key", "are_ep_conformance_localtest", "the only key accepted")
 	flag.StringVar(&cfg.endpointID, "endpoint-id", "ep_conformance", "endpoint id sent in welcome")
 	flag.StringVar(&cfg.path, "path", "/v1/edge/connect", "WebSocket path")
-	flag.DurationVar(&cfg.pingInterval, "ping-interval", 30*time.Second, "ping period")
-	flag.DurationVar(&cfg.soak, "soak", time.Hour, "how long pings must be answered (checklist: an hour)")
+	_ = flag.Duration("ping-interval", 0, "ignored: the server no longer pings (the device does; see -heartbeat)")
+	flag.DurationVar(&cfg.soak, "soak", time.Hour, "how long the client must stay connected on its own heartbeat (checklist: an hour)")
 	flag.DurationVar(&cfg.firstWait, "first-wait", 5*time.Minute, "how long to wait for the client's first attempt")
 	flag.DurationVar(&cfg.eventWait, "event-wait", 2*time.Minute, "how long to wait for an event, a state and a burst")
 	flag.DurationVar(&cfg.revokeWait, "revoke-wait", 150*time.Second, "how long the client must stay away after revoked")
@@ -87,9 +98,28 @@ func main() {
 		"client id = endpoint id, password = -key; MQTT keepalive replaces ping frames")
 	flag.StringVar(&cfg.mqttTCP, "mqtt-tcp", "", "with -mqtt: also listen for plain MQTT over TCP on this address (for example 127.0.0.1:8788)")
 	flag.BoolVar(&cfg.reliability, "reliability", false, "run the reliability checks RC1-RC10 (reliability spec 12.3) instead of the checklist; "+
-		"the client must restart itself after it exits (scripts/run-conformance.sh does)")
+		"the client must be started again after it exits (-client does it)")
 	flag.DurationVar(&cfg.outage, "outage", 60*time.Minute, "-reliability: how long RC2 keeps the client offline (-quick: 2 minutes)")
+	flag.BoolVar(&cfg.compact, "compact", false, "run the codec checks C1-C11 (compact protocol spec 12) instead of the checklist")
+	flag.StringVar(&cfg.codec, "codec", "both", "json, compact or both: run every check group once per codec (the client is started again for each)")
+	flag.StringVar(&cfg.client, "client", "", "the client command line (space separated, no quoting): the server starts it for every pass, "+
+		"adding --codec and the pass's flags, and starts it again whenever it exits with a code other than 0")
+	flag.StringVar(&cfg.clientLog, "client-log", "", "with -client: append the client's output to this file (default: a file in the temp directory)")
+	flag.IntVar(&cfg.heartbeat, "heartbeat", 0, "seconds: the heartbeat every welcome applies, whatever the client asks (0: its heartbeat_s within the limits; -quick: 5)")
+	flag.IntVar(&cfg.hbDefault, "heartbeat-default", 120, "seconds: the heartbeat for a hello without heartbeat_s")
+	flag.IntVar(&cfg.hbMin, "heartbeat-min", 30, "seconds: the lowest heartbeat applied")
+	flag.IntVar(&cfg.hbMax, "heartbeat-max", 240, "seconds: the highest heartbeat applied")
 	flag.Parse()
+	cfg.c9Heartbeat = 30 * time.Second
+	switch cfg.codec {
+	case codecJSON, codecCompact, "both":
+	default:
+		fmt.Fprintln(os.Stderr, "-codec must be json, compact or both")
+		os.Exit(2)
+	}
+	explicit := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+	cfg.codecFlag = !(explicit["codec"] && cfg.codec == codecJSON)
 	if *quick {
 		set := map[string]bool{}
 		flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
@@ -98,7 +128,9 @@ func main() {
 				*d = v
 			}
 		}
-		def("ping-interval", &cfg.pingInterval, 2*time.Second)
+		if !set["heartbeat"] {
+			cfg.heartbeat = 5
+		}
 		def("soak", &cfg.soak, 20*time.Second)
 		def("event-wait", &cfg.eventWait, 30*time.Second)
 		def("revoke-wait", &cfg.revokeWait, 15*time.Second)
@@ -115,78 +147,6 @@ type attempt struct {
 	auth   string
 	query  string
 	status int // 101 accepted, else the HTTP status sent
-}
-
-type inFrame struct {
-	at   time.Time
-	raw  []byte
-	typ  string
-	bin  bool
-	m    map[string]json.RawMessage
-	perr error
-}
-
-type conn struct {
-	ws     *websocket.Conn
-	wmu    sync.Mutex
-	frames chan inFrame
-	// MQTT connections (mqtt.go) have no ws: they send and drop through these.
-	sendFn func([]byte) error
-	killFn func()
-}
-
-func (c *conn) send(v any) error {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	if c.sendFn != nil {
-		return c.sendFn(b)
-	}
-	c.wmu.Lock()
-	defer c.wmu.Unlock()
-	return c.ws.WriteMessage(websocket.TextMessage, b)
-}
-
-// kill drops the TCP connection without a close frame, like a crashed or redeployed server.
-func (c *conn) kill() {
-	if c.killFn != nil {
-		c.killFn()
-		return
-	}
-	_ = c.ws.UnderlyingConn().Close()
-}
-
-// closeRevoked ends the connection after the close frame: a WebSocket close 1000 "revoked", or (MQTT) dropping the
-// client.
-func (c *conn) closeRevoked() {
-	if c.ws == nil {
-		c.kill()
-		return
-	}
-	c.wmu.Lock()
-	_ = c.ws.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "revoked"))
-	c.wmu.Unlock()
-	_ = c.ws.Close()
-}
-
-func (c *conn) readLoop() {
-	defer close(c.frames)
-	c.ws.SetReadLimit(1 << 20) // larger than the protocol limit, so oversize frames are seen and reported
-	for {
-		mt, data, err := c.ws.ReadMessage()
-		if err != nil {
-			return
-		}
-		f := inFrame{at: time.Now(), raw: data, bin: mt != websocket.TextMessage}
-		if !f.bin {
-			f.perr = json.Unmarshal(data, &f.m)
-			if f.perr == nil {
-				_ = json.Unmarshal(f.m["type"], &f.typ)
-			}
-		}
-		c.frames <- f
-	}
 }
 
 type server struct {
@@ -206,7 +166,56 @@ type server struct {
 	// a planned 503 when retryAfterS > 0 (RC9).
 	refuseUntil time.Time
 	retryAfterS int
-	mqttNotes  []string        // -mqtt: topics and flags the router would drop the client for
+	mqttNotes   []string // -mqtt: topics and flags the router would drop the client for
+	start       time.Time
+	// seq -> command id of every command and recheck item sent (codec.go: answers that name only a seq)
+	seqMu  sync.Mutex
+	seqIDs map[int64]string
+}
+
+func (s *server) noteSeq(seq int64, id string) {
+	s.seqMu.Lock()
+	defer s.seqMu.Unlock()
+	if s.seqIDs == nil {
+		s.seqIDs = map[int64]string{}
+	}
+	s.seqIDs[seq] = id
+}
+
+func (s *server) seqID(seq int64) string {
+	s.seqMu.Lock()
+	defer s.seqMu.Unlock()
+	return s.seqIDs[seq]
+}
+
+func (s *server) logf(format string, args ...any) {
+	fmt.Printf("[%6.1fs] %s\n", time.Since(s.start).Seconds(), fmt.Sprintf(format, args...))
+}
+
+// applyHeartbeat is the heartbeat a welcome applies (compact protocol spec 5): -heartbeat when set, else the hello's
+// heartbeat_s (0: the default) clamped to the limits.
+func (s *server) applyHeartbeat(askedS int64) time.Duration {
+	if s.cfg.heartbeat > 0 {
+		return time.Duration(s.cfg.heartbeat) * time.Second
+	}
+	def, lo, hi := s.cfg.hbDefault, s.cfg.hbMin, s.cfg.hbMax
+	if def <= 0 {
+		def = 120
+	}
+	if lo <= 0 {
+		lo = 30
+	}
+	if hi <= 0 {
+		hi = 240
+	}
+	if hi < lo {
+		hi = lo
+	}
+	h := def
+	if askedS > 0 {
+		h = int(askedS)
+	}
+	return time.Duration(min(max(h, lo), hi)) * time.Second
 }
 
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -244,7 +253,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.connected = true
 	s.mu.Unlock()
-	c := &conn{ws: ws, frames: make(chan inFrame, 256)}
+	c := newConn(s, ws)
 	s.conns <- c
 	c.readLoop()
 }
@@ -433,9 +442,10 @@ type session struct {
 	commandBoot    int64
 	limitIssues    int
 
-	// pings (under mu)
-	pings, pongs, missed int
-	maxPong              time.Duration
+	// heartbeat, check 3 (under mu): the connection of the soak and when the soak ran
+	soakConn         *conn
+	soakFrom, soakTo time.Time
+	soakDropped      bool
 
 	// sleep cycle, check 11 (under mu): the first sleep frame and whether its connection closed soon after
 	sleepSeen     bool
@@ -460,7 +470,6 @@ func (s *session) logf(format string, args ...any) {
 type live struct {
 	c       *conn
 	hello   chan inFrame
-	pong    chan inFrame
 	ack     chan inFrame // acks, and error frames that name a command (device refusals)
 	outcome chan inFrame // answers to recheck items
 	ota     chan inFrame // ota_status frames (-ota only)
@@ -470,7 +479,7 @@ type live struct {
 }
 
 func (s *session) route(c *conn) *live {
-	l := &live{c: c, hello: make(chan inFrame, 4), pong: make(chan inFrame, 64), ack: make(chan inFrame, 64),
+	l := &live{c: c, hello: make(chan inFrame, 4), ack: make(chan inFrame, 64),
 		outcome: make(chan inFrame, 64), ota: make(chan inFrame, 64), closed: make(chan struct{})}
 	go func() {
 		defer close(l.closed)
@@ -482,13 +491,9 @@ func (s *session) route(c *conn) *live {
 			s.mu.Unlock()
 		}()
 		for f := range c.frames {
-			if len(f.raw) > maxFrameBytes {
+			if f.codec != codecCompact && len(f.raw) > maxFrameBytes {
 				s.limit("frame of %d bytes (limit 64 KB)", len(f.raw))
 				_ = c.send(errFrame("frame_too_large", "frames are at most 64 KB", ""))
-				continue
-			}
-			if f.bin {
-				s.checks[2].note("client sent a binary frame; the protocol uses text frames only")
 				continue
 			}
 			if f.perr != nil {
@@ -504,11 +509,6 @@ func (s *session) route(c *conn) *live {
 			switch f.typ {
 			case "hello":
 				l.hello <- f
-			case "pong":
-				select {
-				case l.pong <- f:
-				default:
-				}
 			case "ack":
 				select {
 				case l.ack <- f:
@@ -754,55 +754,6 @@ func (s *session) onState(c *conn, f inFrame) {
 	}
 }
 
-// pinger sends a ping every interval and expects a pong within 10 seconds, until the connection closes.
-func (s *session) pinger(l *live, stop <-chan struct{}) {
-	t := time.NewTicker(s.cfg.pingInterval)
-	defer t.Stop()
-	n := 0
-	for {
-		select {
-		case <-stop:
-			return
-		case <-l.closed:
-			return
-		case <-t.C:
-		}
-		n++
-		id := fmt.Sprintf("p%d", n)
-		for len(l.pong) > 0 {
-			<-l.pong
-		}
-		sent := time.Now()
-		if l.c.send(map[string]any{"v": protoV, "type": "ping", "id": id}) != nil {
-			return
-		}
-		s.mu.Lock()
-		s.pings++
-		s.mu.Unlock()
-		select {
-		case <-l.pong:
-			d := time.Since(sent)
-			s.mu.Lock()
-			s.pongs++
-			if d > s.maxPong {
-				s.maxPong = d
-			}
-			s.mu.Unlock()
-		case <-time.After(pongDeadline):
-			s.mu.Lock()
-			s.missed++
-			s.mu.Unlock()
-			s.checks[3].fail("ping %s not answered within 10 s", id)
-		case <-l.closed:
-			s.uncountPing()
-			return
-		case <-stop: // the soak ended while this ping was out: it does not count
-			s.uncountPing()
-			return
-		}
-	}
-}
-
 func (s *session) waitAttempt(d time.Duration) (attempt, bool) {
 	select {
 	case a := <-s.srv.attempts:
@@ -829,7 +780,11 @@ func (s *session) greet(l *live, first bool, extra map[string]any) bool {
 	select {
 	case h = <-l.hello:
 	case <-l.closed:
-		c2.fail("connection closed before hello")
+		if code := l.c.refusedCode(); code != "" {
+			c2.fail("hello refused: %s (its profile reference; see PORTING.md section 4)", code)
+		} else {
+			c2.fail("connection closed before hello")
+		}
 		return false
 	case <-time.After(10 * time.Second):
 		c2.fail("no hello within 10 s of connecting")
@@ -839,7 +794,10 @@ func (s *session) greet(l *live, first bool, extra map[string]any) bool {
 	if err := json.Unmarshal(h.m["fw"], &fw); err != nil || fw == "" {
 		c2.fail("hello has no fw (firmware version) string")
 	}
-	caps := h.m["capabilities"]
+	if want, got := s.cfg.codec, l.c.codecName(); (want == codecJSON || want == codecCompact) && got != want {
+		c2.fail("hello in the %s codec; this pass expects %s (start the client with --codec %s)", got, want, want)
+	}
+	caps := l.c.capabilities(h.m)
 	doc, problems := parseDocument(caps)
 	if problems != nil {
 		for _, p := range problems {
@@ -1066,28 +1024,13 @@ func checkBackoff(c *check, gaps []time.Duration) {
 	}
 }
 
-func run(cfg config) int {
-	ln, err := net.Listen("tcp", cfg.addr)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "listen:", err)
-		return 2
-	}
-	if cfg.ota {
-		return newSession(cfg).executeOTA(ln)
-	}
-	if cfg.reliability {
-		return newSession(cfg).executeReliability(ln)
-	}
-	return newSession(cfg).execute(ln)
-}
-
 func newSession(cfg config) *session {
 	s := &session{cfg: cfg, start: time.Now(), eventKeys: map[string]bool{}, stateAt: map[string]time.Time{}, tokens: eventBurst,
 		replayTokens: replayBurst, replayTokensAt: time.Now()}
 	titles := []string{"",
 		"Connects with the key in the header; a refused key is not retried fast",
 		"Sends hello with a capability document that passes validation",
-		"Answers every ping within 10 s for the whole soak",
+		"Pings when it hears nothing for the heartbeat (welcome.heartbeat_s) and stays connected for the whole soak",
 		"Acks a command within ttl_ms; replays a repeated id; refuses expired and other-epoch commands",
 		"Sends events with unique record ids and keeps them until event_ack",
 		"Sends state that passes its state_schema",
@@ -1102,31 +1045,19 @@ func newSession(cfg config) *session {
 	for i := 1; i <= numChecks; i++ {
 		s.checks[i] = &check{title: titles[i]}
 	}
-	s.srv = &server{cfg: cfg, attempts: make(chan attempt, 64), conns: make(chan *conn, 4)}
+	s.srv = &server{cfg: cfg, attempts: make(chan attempt, 64), conns: make(chan *conn, 4), start: s.start}
 	return s
 }
 
 // execute serves on ln and runs the checks; it returns 0 when all of them pass.
 func (s *session) execute(ln net.Listener) (code int) {
 	cfg, srv := s.cfg, s.srv
-	httpSrv := &http.Server{Handler: srv}
+	stop := s.serve(ln)
+	defer stop()
 	scheme := "ws"
 	if cfg.tlsCert != "" {
 		scheme = "wss"
 	}
-	go func() {
-		var err error
-		if cfg.tlsCert != "" {
-			err = httpSrv.ServeTLS(ln, cfg.tlsCert, cfg.tlsKey)
-		} else {
-			err = httpSrv.Serve(ln)
-		}
-		if err != nil && err != http.ErrServerClosed {
-			fmt.Fprintln(os.Stderr, "server:", err)
-			os.Exit(2)
-		}
-	}()
-	defer httpSrv.Close()
 	if cfg.mqtt {
 		b, err := newMQTTBroker(srv)
 		if err != nil {
@@ -1138,9 +1069,10 @@ func (s *session) execute(ln net.Listener) (code int) {
 		fmt.Printf("Edge conformance server (MQTT)\n  URL: %s://%s%s  (MQTT over WebSocket, subprotocol mqtt)\n  client id: %s  password: %s\n  topics: %s, %s\n  soak %s on MQTT keepalive\n\nStart the client now.\n\n",
 			scheme, ln.Addr(), mqttPath, cfg.endpointID, cfg.key, upTopic(cfg.endpointID), downTopic(cfg.endpointID), cfg.soak)
 	} else {
-		fmt.Printf("Edge conformance server\n  URL: %s://%s%s\n  key: %s\n  soak %s, pings every %s\n\nStart the client now.\n\n",
-			scheme, ln.Addr(), cfg.path, cfg.key, cfg.soak, cfg.pingInterval)
+		fmt.Printf("Edge conformance server%s\n  URL: %s://%s%s\n  key: %s\n  soak %s; the client pings (heartbeat %s)\n\nStart the client now.\n\n",
+			s.codecTitle(), scheme, ln.Addr(), cfg.path, cfg.key, cfg.soak, s.heartbeatTitle())
 	}
+	s.startClient()
 
 	defer func() {
 		if s.report() > 0 {
@@ -1195,10 +1127,9 @@ func (s *session) execute(ln net.Listener) (code int) {
 	s.tokensAt = time.Now()
 	s.mu.Unlock()
 	welcomeAt := time.Now()
-	stopPing := make(chan struct{})
-	if !cfg.mqtt {
-		go s.pinger(l, stopPing) // over MQTT the keepalive keeps the connection; the server sends no ping frames
-	}
+	s.mu.Lock()
+	s.soakConn, s.soakFrom = conn1, welcomeAt // the server sends no pings: the client pings when it hears nothing for H
+	s.mu.Unlock()
 
 	// 4. Commands.
 	s.checkCommands(l)
@@ -1219,20 +1150,25 @@ func (s *session) execute(ln net.Listener) (code int) {
 		time.Sleep(200 * time.Millisecond)
 	}
 
-	// 3. Soak: pings answered for the whole period.
+	// 3. Soak: the client pings when it has heard nothing for the heartbeat; the server answers pong and stays quiet.
 	if rest := cfg.soak - time.Since(welcomeAt); rest > 0 {
 		if cfg.mqtt {
 			s.logf("soak: staying connected through MQTT keepalive for another %s", rest.Round(time.Second))
 		} else {
-			s.logf("soak: answering pings for another %s", rest.Round(time.Second))
+			s.logf("soak: quiet for another %s; the client must ping after every %s without a frame", rest.Round(time.Second), conn1.appliedHeartbeat())
 		}
 		select {
 		case <-time.After(rest):
 		case <-l.closed:
+			s.mu.Lock()
+			s.soakDropped = true
+			s.mu.Unlock()
 			s.checks[3].fail("connection dropped during the soak")
 		}
 	}
-	close(stopPing)
+	s.mu.Lock()
+	s.soakTo = time.Now()
+	s.mu.Unlock()
 
 	// 7. Drop the connection; refuse twice with 503; the client must back off, then reconnect.
 	c7 := s.checks[7]
@@ -1273,7 +1209,13 @@ func (s *session) execute(ln net.Listener) (code int) {
 		item := func(id string, seq, gen int64) map[string]any {
 			return map[string]any{"id": id, "seq": seq, "generation": gen, "boot": cmdBoot, "tracking": "volatile"}
 		}
-		recheck = map[string]any{"recheck": []any{item(unknownID, s.nextSeq()+1000, 1), item(cmdID, cmdSeq, 1), item(oldGenID, cmdSeq, 99)}}
+		// A compact device answers by seq alone, so the item of another generation gets a seq of its own there; the
+		// device checks the generation first either way (reliability spec 4.5).
+		oldGenSeq := cmdSeq
+		if conn2.waitCodec(10*time.Second) == codecCompact {
+			oldGenSeq = s.nextSeq() + 2000
+		}
+		recheck = map[string]any{"recheck": []any{item(unknownID, s.nextSeq()+1000, 1), item(cmdID, cmdSeq, 1), item(oldGenID, oldGenSeq, 99)}}
 	}
 	if !s.greet(l2, false, recheck) {
 		c7.fail("no valid hello after reconnecting")
@@ -1319,14 +1261,14 @@ func redact(s string) string {
 
 func (s *session) report() int {
 	s.mu.Lock()
-	// 3: pings
+	// 3: the heartbeat
 	c3 := s.checks[3]
 	if s.cfg.mqtt {
 		c3.note("MQTT: no ping frames; the connection stayed up through the soak on MQTT keepalive")
-	} else if s.pings == 0 {
-		c3.fail("no ping was sent (the run ended early)")
-	} else {
-		c3.note("%d pings, %d pongs, %d missed, slowest pong %d ms", s.pings, s.pongs, s.missed, s.maxPong.Milliseconds())
+	} else if s.soakConn == nil || s.soakTo.IsZero() {
+		c3.fail("not run: the run ended before the soak")
+	} else if !s.soakDropped {
+		judgeHeartbeat(c3, s.soakConn, s.soakFrom, s.soakTo)
 	}
 	// 5: events
 	c5 := s.checks[5]
@@ -1377,12 +1319,6 @@ func (s *session) report() int {
 		fmt.Printf("\n%d of %d checks did not pass.\n", failed, numChecks)
 	}
 	return failed
-}
-
-func (s *session) uncountPing() {
-	s.mu.Lock()
-	s.pings--
-	s.mu.Unlock()
 }
 
 // checkDesired (check 9) sends a desired frame for the first resource with a state_schema property and waits for a
