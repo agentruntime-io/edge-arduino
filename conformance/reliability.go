@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"math"
 	"net"
-	"net/http"
 	"os"
 	"regexp"
 	"sort"
@@ -45,6 +44,9 @@ type relRecord struct {
 	reason            string
 	first             bool // the first time this id arrived
 	history, hasState bool
+	codec             string
+	wire              []byte // the compact frame as it arrived (-compact C8)
+	hasAge, hasTS     bool
 }
 
 type relCmd struct {
@@ -111,10 +113,20 @@ type relSession struct {
 	current     *relConn
 }
 
+// newRelSession plays the platform for the reliability test device (also used by the -compact check C8).
+func newRelSession(s *session) *relSession {
+	rs := &relSession{s: s, cfg: s.cfg, srv: s.srv, seen: map[string]int{}, ackMode: "now", held: map[string]bool{},
+		cmds: map[string]*relCmd{}, answersSeen: map[string][]map[string]json.RawMessage{}}
+	for i := 1; i <= numRelChecks; i++ {
+		rs.checks[i] = &check{}
+	}
+	rs.hcheck = &check{title: "hello carries the v2 device block (boot, generation, journal, outbox, storage)"}
+	return rs
+}
+
 func (s *session) executeReliability(ln net.Listener) (code int) {
 	cfg, srv := s.cfg, s.srv
-	rs := &relSession{s: s, cfg: cfg, srv: srv, seen: map[string]int{}, ackMode: "now", held: map[string]bool{},
-		cmds: map[string]*relCmd{}, answersSeen: map[string][]map[string]json.RawMessage{}}
+	rs := newRelSession(s)
 	titles := []string{"",
 		"Failure boundaries 3-7 of a journal-tracked command (crash and drop): outcome and execution count",
 		"Outage: RAM and persistent events beyond capacity; replay order, rates and window; acked drop reports",
@@ -128,18 +140,10 @@ func (s *session) executeReliability(ln net.Listener) (code int) {
 		"Journal: eviction rules, journal_full, retire by journal_ack, stale duplicates, latest-wins, factory reset",
 	}
 	for i := 1; i <= numRelChecks; i++ {
-		rs.checks[i] = &check{title: titles[i]}
+		rs.checks[i].title = titles[i]
 	}
-	rs.hcheck = &check{title: "hello carries the v2 device block (boot, generation, journal, outbox, storage)"}
-
-	httpSrv := &http.Server{Handler: srv}
-	go func() {
-		if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
-			fmt.Fprintln(os.Stderr, "server:", err)
-			os.Exit(2)
-		}
-	}()
-	defer httpSrv.Close()
+	stop := s.serve(ln)
+	defer stop()
 	if cfg.mqtt {
 		b, err := newMQTTBroker(srv)
 		if err != nil {
@@ -149,8 +153,9 @@ func (s *session) executeReliability(ln net.Listener) (code int) {
 		defer b.close()
 		srv.mqtt = b
 	}
-	fmt.Printf("Edge conformance server: reliability checks RC1-RC10 (%s)\n  outage %s\n\nStart the reliability client now (it must restart after it exits).\n\n",
-		map[bool]string{true: "MQTT", false: "WebSocket"}[cfg.mqtt], cfg.outage)
+	fmt.Printf("Edge conformance server: reliability checks RC1-RC10 (%s)%s\n  outage %s; the client pings (heartbeat %s)\n\nStart the reliability client now (it must restart after it exits).\n\n",
+		map[bool]string{true: "MQTT", false: "WebSocket"}[cfg.mqtt], s.codecTitle(), cfg.outage, s.heartbeatTitle())
+	s.startClient("--reliability", "--store", s.storeDir())
 	defer func() {
 		if rs.report() > 0 {
 			code = 1
@@ -221,12 +226,18 @@ func (rs *relSession) next(wait time.Duration, why string, recheck []map[string]
 	select {
 	case h = <-rc.hello:
 	case <-rc.closed:
+		if code := c.refusedCode(); code != "" {
+			rs.abort(rs.hcheck, "connection %d: hello refused %s", n, code)
+		}
 		rs.abort(rs.hcheck, "connection %d closed before hello", n)
 	case <-time.After(10 * time.Second):
 		rs.abort(rs.hcheck, "no hello within 10 s on connection %d", n)
 	}
 	hc := rs.hcheck
 	hc.ran = true
+	if want, got := rs.cfg.codec, c.codecName(); (want == codecJSON || want == codecCompact) && got != want {
+		hc.fail("connection %d: hello in the %s codec; this pass expects %s (start the client with --codec %s)", n, got, want, want)
+	}
 	_ = json.Unmarshal(h.m["device"], &rc.device)
 	_ = json.Unmarshal(rc.device["storage"], &rc.storage)
 	var boot, gen int64
@@ -256,7 +267,7 @@ func (rs *relSession) next(wait time.Duration, why string, recheck []map[string]
 		hc.fail("connection %d: device.storage must be the storage block with persistent: true", n)
 	}
 	rc.boot, rc.gen, rc.journalID = boot, gen, journal.ID
-	doc, problems := parseDocument(h.m["capabilities"])
+	doc, problems := parseDocument(c.capabilities(h.m))
 	if problems != nil {
 		rs.abort(hc, "capability document: %s", strings.Join(problems, "; "))
 	}
@@ -312,30 +323,14 @@ func (rs *relSession) next(wait time.Duration, why string, recheck []map[string]
 	}
 	rs.logf("connection %d (%s): boot %d, generation %d, journal %s; welcome epoch %d, generation %d, %d recheck item(s)",
 		n, why, boot, gen, journal.ID, rc.epoch, generation, len(recheck))
-	if !rs.cfg.mqtt {
-		go rc.pinger()
-	}
 	return rc
-}
-
-func (rc *relConn) pinger() {
-	t := time.NewTicker(20 * time.Second)
-	defer t.Stop()
-	for {
-		select {
-		case <-rc.closed:
-			return
-		case <-t.C:
-			_ = rc.c.send(map[string]any{"v": protoV, "type": "ping", "id": newID("p")})
-		}
-	}
 }
 
 func (rc *relConn) route() {
 	defer close(rc.closed)
 	rs := rc.rs
 	for f := range rc.c.frames {
-		if f.bin || f.perr != nil {
+		if f.perr != nil {
 			continue
 		}
 		var v int
@@ -347,7 +342,6 @@ func (rc *relConn) route() {
 		switch f.typ {
 		case "hello":
 			rc.hello <- f
-		case "pong", "ping":
 		case "ack", "outcome", "stage":
 			rc.answers <- f
 		case "error":
@@ -377,7 +371,11 @@ func (rs *relSession) onRecord(rc *relConn, f inFrame) {
 		_ = rc.c.send(errFrame("invalid_event_id", "the id must be <generation>.<boot>.<hseq>", id))
 		return
 	}
-	rec := relRecord{id: id, gen: gen, boot: boot, hseq: hseq, typ: f.typ, event: str(f.m["event"]), at: f.at, conn: rc.n, reason: str(f.m["reason"])}
+	rec := relRecord{id: id, gen: gen, boot: boot, hseq: hseq, typ: f.typ, event: str(f.m["event"]), at: f.at, conn: rc.n, reason: str(f.m["reason"]),
+		codec: f.codec, hasAge: !absent(f.m["age_ms"]), hasTS: !absent(f.m["ts"])}
+	if f.codec == codecCompact {
+		rec.wire = f.raw
+	}
 	rec.replay = string(f.m["replay"]) == "true"
 	if f.typ == "events_dropped" {
 		_ = json.Unmarshal(f.m["ranges"], &rec.ranges)
@@ -674,7 +672,7 @@ func (rs *relSession) rc4(rcp **relConn) {
 	before := rc.counts(c)
 	cmd := rc.send("pulse", nil, cmdOpt{})
 	a, ok := rc.answer(cmd.id, 10*time.Second, true)
-	if !ok || str(a["status"]) != "done" || string(a["recorded"]) != "true" {
+	if !ok || str(a["status"]) != "done" || !recordedTrue(a, rc.c.codecName()) {
 		rs.abort(c, "journal-tracked pulse answered %s; want ack done, recorded true", compact(mustJSON(a)))
 	}
 	rs.mu.Lock()
@@ -1413,3 +1411,12 @@ func (rs *relSession) report() int {
 }
 
 var _ = sort.Strings
+
+// recordedTrue: the answer says its outcome was recorded. The compact codec sends only "unrecorded" (ack flag bit3),
+// so there an answer without recorded: false was recorded.
+func recordedTrue(a map[string]json.RawMessage, codec string) bool {
+	if codec == codecCompact {
+		return string(a["recorded"]) != "false"
+	}
+	return string(a["recorded"]) == "true"
+}

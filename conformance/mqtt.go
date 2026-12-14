@@ -136,7 +136,7 @@ func (h *mqttHook) OnConnect(cl *mqtt.Client, pk packets.Packet) error {
 func (h *mqttHook) OnConnectAuthenticate(*mqtt.Client, packets.Packet) bool { return true }
 
 func (h *mqttHook) OnSessionEstablished(cl *mqtt.Client, _ packets.Packet) {
-	c := &conn{frames: make(chan inFrame, 256)}
+	c := newConn(h.b.srv, nil)
 	c.sendFn = func(b []byte) error { return h.b.publish(cl, b) }
 	c.killFn = func() { cl.Stop(errors.New("dropped by the conformance server")) }
 	h.b.mu.Lock()
@@ -156,6 +156,7 @@ func (h *mqttHook) OnDisconnect(cl *mqtt.Client, _ error, _ bool) {
 	h.b.mu.Unlock()
 	if c != nil {
 		close(c.frames)
+		c.finish()
 	}
 }
 
@@ -191,12 +192,9 @@ func (h *mqttHook) OnPublish(cl *mqtt.Client, pk packets.Packet) (packets.Packet
 	if c == nil {
 		return pk, packets.ErrRejectPacket
 	}
-	f := inFrame{at: time.Now(), raw: append([]byte(nil), pk.Payload...)}
-	f.perr = json.Unmarshal(f.raw, &f.m)
-	if f.perr == nil {
-		_ = json.Unmarshal(f.m["type"], &f.typ)
-	}
-	c.frames <- f
+	// One frame per payload; the first up payload picks the codec ('{' JSON, 0x01 compact; compact spec 4).
+	payload := append([]byte(nil), pk.Payload...)
+	c.deliver(payload, textFirst(payload), time.Now())
 	return pk, packets.CodeSuccessIgnore
 }
 
