@@ -5,6 +5,7 @@
 #define EDGE_LITE_HEARTBEAT_S 120
 #define EDGE_LITE_MAX_RX 1024
 #define EDGE_LOG_LEVEL 1
+#define EDGE_ARDUINO_VERSION "0.3.0"  // the vectors' hello was recorded with edge-arduino/0.3.0
 
 #include <stdio.h>
 #include <string.h>

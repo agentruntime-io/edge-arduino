@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "../EdgeTransport.h"
+#include "../EdgeVersion.h"
 #include "EdgeFields.h"
 #include "EdgeLiteConfig.h"
 #include "EdgeProfile.h"
@@ -619,7 +620,7 @@ inline void EdgeLite::sendHello() {
   w.uint(1);
   w.text(_fw ? _fw : "");
   w.uint(2);
-  w.text("edge-arduino/0.3.0");
+  w.text("edge-arduino/" EDGE_ARDUINO_VERSION);
   w.uint(4);
   w.array(2);
   w.uint(EDGE_LITE_OUTBOX_RECORDS);
