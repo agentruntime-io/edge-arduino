@@ -120,8 +120,14 @@ Two ways to describe the device:
   full build; values travel as CBOR maps with text keys. **Save as profile** in the Console turns a described device
   into a profile.
 
+Nested fields (arrays, objects, `any`) are read and written as CBOR items: `EdgeArgs::getRaw()` gives a field's
+encoded item and `EdgeFields::setRaw()` writes one (CBOR-encoded values only; a fixed value refuses it). A command
+whose result does not fit the handler's buffer or a frame is answered `result_truncated`, without the result; a
+command missing a required field of its profile is refused `invalid_args` and not run.
+
 Sizes are set at compile time with `#define`s placed before the `#include` (`src/edge/lite/EdgeLiteConfig.h`:
-resources, commands, events, the receive and send buffers, the RAM outbox, the answer window). The settings are part
+resources, commands, events, the receive and send buffers, the RAM outbox, the answer window, the handler's result
+buffer). The settings are part
 of the class's link name, so two files built with different settings fail to link instead of misbehaving.
 
 LITE_SIZES_TABLE

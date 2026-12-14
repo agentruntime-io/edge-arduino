@@ -12,10 +12,13 @@
 #define EDGE_LITE_MAX_RESOURCES 4
 #endif
 #ifndef EDGE_LITE_MAX_COMMANDS
-#define EDGE_LITE_MAX_COMMANDS 16  // all resources together
+// All resources together. (No comment after a #define here: some cores preprocess with comments kept, and these
+// values are pasted into the class name.)
+#define EDGE_LITE_MAX_COMMANDS 16
 #endif
 #ifndef EDGE_LITE_MAX_EVENTS
-#define EDGE_LITE_MAX_EVENTS 16  // all resources together
+// All resources together.
+#define EDGE_LITE_MAX_EVENTS 16
 #endif
 // Largest frame body this device accepts (hello max_rx): the relay never sends more (spec 3.8).
 #ifndef EDGE_LITE_MAX_RX
@@ -44,6 +47,10 @@
 #endif
 #ifndef EDGE_LITE_RESULT_INLINE
 #define EDGE_LITE_RESULT_INLINE 24
+#endif
+// The values a command handler can fill (EdgeResult). A result that does not fit is answered result_truncated.
+#ifndef EDGE_LITE_RESULT_BYTES
+#define EDGE_LITE_RESULT_BYTES 96
 #endif
 // Latest reported state per resource (encoded).
 #ifndef EDGE_LITE_STATE_BYTES

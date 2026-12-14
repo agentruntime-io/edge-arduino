@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "EdgeCbor.h"
+#include "EdgeLiteConfig.h"
 #include "EdgeProfile.h"
 
 // A string or byte string inside a received frame (not NUL-terminated).
@@ -129,6 +130,11 @@ class EdgeArgs {
   // An enum is its value index (profile); a dynamic device gets enum values as strings (getString).
   int getEnum(uint8_t n, int def = -1) const { return (int)intAt(locate(n, nullptr), def); }
   int getEnum(const char* name, int def = -1) const { return (int)intAt(locate(0, name), def); }
+
+  // One field's encoded CBOR item (arrays, objects, any, or any field of a CBOR value): *p points into the frame,
+  // valid during the handler. False when the field is absent or the value is fixed-encoded (no CBOR items).
+  bool getRaw(uint8_t n, const uint8_t** p, size_t* len) const { return rawAt(locate(n, nullptr), p, len); }
+  bool getRaw(const char* name, const uint8_t** p, size_t* len) const { return rawAt(locate(0, name), p, len); }
 
   // The raw value bytes, for decoders of nested values (arrays, objects): a CBOR item.
   const uint8_t* data() const { return _p; }
@@ -261,6 +267,14 @@ class EdgeArgs {
     double d;
     return cborNumber(l.item, d) ? d : def;
   }
+  bool rawAt(const Loc& l, const uint8_t** p, size_t* len) const {
+    if (!l.found || l.fixed) return false;
+    edgelite::CborReader r(l.at, (size_t)(_p + _n - l.at));
+    if (!r.skip()) return false;
+    if (p) *p = l.at;
+    if (len) *len = r.pos();
+    return true;
+  }
   EdgeStr strAt(const Loc& l) const {
     EdgeStr s;
     if (!l.found) return s;
@@ -305,6 +319,10 @@ class EdgeFieldsBase {
   bool set(const char* name, const char* s) { return putStr(0, name, 's', s, s ? strlen(s) : 0); }
   bool setBytes(const char* name, const uint8_t* p, size_t len) { return putStr(0, name, 'y', (const char*)p, len); }
   bool setEnum(const char* name, uint8_t index) { return setUint(0, name, index); }
+  // A pre-encoded CBOR item (one well-formed item of at most 65,535 bytes), for arrays, objects and any; for example
+  // a field copied with EdgeArgs::getRaw. Only CBOR-encoded values take it: writing it into a fixed value fails.
+  bool setRaw(uint8_t n, const uint8_t* p, size_t len) { return putRaw(n, nullptr, p, len); }
+  bool setRaw(const char* name, const uint8_t* p, size_t len) { return putRaw(0, name, p, len); }
 
   // A failing handler says why: the text goes in the ack's error (keep the string alive: a literal).
   void fail(const char* message) { _error = message; }
@@ -314,7 +332,8 @@ class EdgeFieldsBase {
   bool overflow() const { return _over; }
 
   // Writes the values for spec (null: dynamic, text keys). mixed: undeclared names become text keys (results).
-  // Returns the length, or -1 when a value does not fit its field or out is too small.
+  // Returns the length; -1 when a value does not fit its field; -2 when the values do not fit: out is too small, or
+  // a set() did not fit this buffer (overflow()).
   int write(const EdgeValueSpec* spec, bool mixed, uint8_t* out, size_t cap) const;
 
  protected:
@@ -329,8 +348,19 @@ class EdgeFieldsBase {
     uint64_t x = v;
     return put(n, name, 'u', &x, 8);
   }
+  bool putRaw(uint8_t n, const char* name, const uint8_t* p, size_t len) {
+    if (len == 0 || len > 0xFFFF) return (_over = true), false;
+    edgelite::CborReader r(p, len);
+    if (!r.skip() || r.pos() != len) return false;  // not exactly one well-formed item
+    if (!head(n, name, 'r', 2 + len)) return false;
+    _b[_len++] = (uint8_t)(len >> 8);
+    _b[_len++] = (uint8_t)len;
+    memcpy(_b + _len, p, len);
+    _len += len;
+    return true;
+  }
   // Entry: u8 n, u8 tag (bit 7: a name pointer follows), [const char* name], payload (b: 1, i/u/d: 8,
-  // s/y: u8 len + bytes).
+  // s/y: u8 len + bytes, r: u16 len + a CBOR item).
   size_t head(uint8_t n, const char* name, char tag, size_t payload) {
     size_t need = 2 + (name ? sizeof(const char*) : 0) + payload;
     if (_len + need > _cap) return (_over = true), 0;
@@ -372,6 +402,11 @@ class EdgeFieldsBase {
       e.len = _b[pos++];
       e.v = _b + pos;
       pos += e.len;
+    } else if (e.tag == 'r') {
+      e.len = (size_t)_b[pos] << 8 | _b[pos + 1];
+      pos += 2;
+      e.v = _b + pos;
+      pos += e.len;
     } else {
       e.len = e.tag == 'b' ? 1 : 8;
       e.v = _b + pos;
@@ -384,7 +419,7 @@ class EdgeFieldsBase {
     return e.name ? edgelite::fieldByName(spec, e.name) : edgelite::fieldByNumber(spec, e.n);
   }
   bool writeCbor(edgelite::CborWriter& w, const Entry& e, uint8_t type) const;
-  bool writeFixed(uint8_t* out, size_t cap, size_t& len, const Entry& e, uint8_t type) const;
+  int writeFixed(uint8_t* out, size_t cap, size_t& len, const Entry& e, uint8_t type) const;
 
   uint8_t* _b;
   size_t _cap, _len = 0;
@@ -401,8 +436,8 @@ class EdgeFields : public EdgeFieldsBase {
   uint8_t _buf[N];
 };
 
-// The result a command handler fills (96 bytes of values).
-typedef EdgeFields<96> EdgeResult;
+// The result a command handler fills (EDGE_LITE_RESULT_BYTES of values, 96 by default).
+typedef EdgeFields<EDGE_LITE_RESULT_BYTES> EdgeResult;
 
 // --- EdgeFieldsBase::write ---
 
@@ -446,23 +481,27 @@ inline bool EdgeFieldsBase::writeCbor(edgelite::CborWriter& w, const Entry& e, u
       if (type && type != EdgeT_Bytes && type != EdgeT_Any) return false;
       w.bytes(e.v, e.len);
       return true;
+    case 'r':  // a pre-encoded item: the caller vouches for its type
+      w.raw(e.v, e.len);
+      return true;
   }
   return false;
 }
 
-inline bool EdgeFieldsBase::writeFixed(uint8_t* out, size_t cap, size_t& len, const Entry& e, uint8_t type) const {
+// 0 written, -1 the value does not fit the field's type, -2 out is too small.
+inline int EdgeFieldsBase::writeFixed(uint8_t* out, size_t cap, size_t& len, const Entry& e, uint8_t type) const {
   using namespace edgelite;
   auto putBE = [&](uint64_t v, size_t wdt) {
-    if (len + wdt > cap) return false;
+    if (len + wdt > cap) return -2;
     for (size_t k = 0; k < wdt; ++k) out[len++] = (uint8_t)(v >> (8 * (wdt - 1 - k)));
-    return true;
+    return 0;
   };
   int64_t i;
   uint64_t u;
   double d;
   switch (type) {
     case EdgeT_Bool:
-      if (e.tag != 'b') return false;
+      if (e.tag != 'b') return -1;
       return putBE(e.v[0] ? 1 : 0, 1);
     case EdgeT_F32:
     case EdgeT_F64: {
@@ -473,7 +512,7 @@ inline bool EdgeFieldsBase::writeFixed(uint8_t* out, size_t cap, size_t& len, co
       else if (e.tag == 'u')
         memcpy(&u, e.v, 8), d = (double)u;
       else
-        return false;
+        return -1;
       if (type == EdgeT_F32) {
         float f = (float)d;
         uint32_t b;
@@ -486,38 +525,39 @@ inline bool EdgeFieldsBase::writeFixed(uint8_t* out, size_t cap, size_t& len, co
     }
     case EdgeT_Str:
     case EdgeT_Bytes:
-      if ((type == EdgeT_Str) != (e.tag == 's') || len + 1 + e.len > cap) return false;
+      if ((type == EdgeT_Str) != (e.tag == 's') || (e.tag != 's' && e.tag != 'y')) return -1;
+      if (len + 1 + e.len > cap) return -2;
       out[len++] = (uint8_t)e.len;
       memcpy(out + len, e.v, e.len);
       len += e.len;
-      return true;
+      return 0;
     default: {
       size_t wdt = fixedWidth(type);
-      if (!wdt) return false;
+      if (!wdt) return -1;
       if (e.tag == 'i') {
         memcpy(&i, e.v, 8);
-        if (isUnsigned(type) ? (i < 0 || (uint64_t)i > unsignedMax(type)) : (i < signedMin(type) || i > signedMax(type))) return false;
+        if (isUnsigned(type) ? (i < 0 || (uint64_t)i > unsignedMax(type)) : (i < signedMin(type) || i > signedMax(type))) return -1;
         return putBE((uint64_t)i, wdt);
       }
       if (e.tag == 'u') {
         memcpy(&u, e.v, 8);
-        if (isUnsigned(type) ? u > unsignedMax(type) : u > (uint64_t)signedMax(type)) return false;
+        if (isUnsigned(type) ? u > unsignedMax(type) : u > (uint64_t)signedMax(type)) return -1;
         return putBE(u, wdt);
       }
-      return false;
+      return -1;  // 'r' (pre-encoded CBOR) and anything else: not in a fixed value
     }
   }
 }
 
 inline int EdgeFieldsBase::write(const EdgeValueSpec* spec, bool mixed, uint8_t* out, size_t cap) const {
   using namespace edgelite;
-  if (_over) return -1;  // a value did not fit the buffer: never send part of it
+  if (_over) return -2;  // a value did not fit the buffer: never send part of it
   if (spec && spec->fixed) {
     uint8_t optional = 0;
     for (uint8_t k = 0; k < spec->count; ++k)
       if (!(spec->fields[k].flags & kEdgeFieldRequired)) ++optional;
     size_t len = (optional + 7) / 8;
-    if (len > cap) return -1;
+    if (len > cap) return -2;
     memset(out, 0, len);
     // Every entry must name a field.
     size_t pos = 0;
@@ -542,7 +582,7 @@ inline int EdgeFieldsBase::write(const EdgeValueSpec* spec, bool mixed, uint8_t*
         out[oi / 8] |= (uint8_t)(1 << (oi % 8));
         ++oi;
       }
-      if (!writeFixed(out, cap, len, *found, f.type)) return -1;
+      if (int rc = writeFixed(out, cap, len, *found, f.type)) return rc;
     }
     return (int)len;
   }
@@ -566,5 +606,5 @@ inline int EdgeFieldsBase::write(const EdgeValueSpec* spec, bool mixed, uint8_t*
       return -1;  // a field number without a profile, or an undeclared name in a typed value
     }
   }
-  return w.overflow() ? -1 : (int)w.length();
+  return w.overflow() ? -2 : (int)w.length();
 }

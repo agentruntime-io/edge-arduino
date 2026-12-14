@@ -21,12 +21,12 @@
 
 // Settings are part of the type's name, so two translation units built with different sizes fail to link instead of
 // misbehaving (spec 6.5 S6).
-#define EDGE_LITE_NAME2(r, c, e, t, o, b, a, i, s) lite_r##r##_c##c##_e##e##_t##t##_o##o##_b##b##_a##a##_i##i##_s##s
-#define EDGE_LITE_NAME(r, c, e, t, o, b, a, i, s) EDGE_LITE_NAME2(r, c, e, t, o, b, a, i, s)
+#define EDGE_LITE_NAME2(r, c, e, t, o, b, a, i, s, v) lite_r##r##_c##c##_e##e##_t##t##_o##o##_b##b##_a##a##_i##i##_s##s##_v##v
+#define EDGE_LITE_NAME(r, c, e, t, o, b, a, i, s, v) EDGE_LITE_NAME2(r, c, e, t, o, b, a, i, s, v)
 #define EDGE_LITE_NS                                                                                                  \
   EDGE_LITE_NAME(EDGE_LITE_MAX_RESOURCES, EDGE_LITE_MAX_COMMANDS, EDGE_LITE_MAX_EVENTS, EDGE_LITE_TX,                  \
                  EDGE_LITE_OUTBOX_RECORDS, EDGE_LITE_RECORD_BYTES, EDGE_LITE_ANSWERS, EDGE_LITE_RESULT_INLINE,         \
-                 EDGE_LITE_STATE_BYTES)
+                 EDGE_LITE_STATE_BYTES, EDGE_LITE_RESULT_BYTES)
 
 // Status of the connection (onStatus).
 enum class EdgeLiteStatus : uint8_t {
@@ -85,6 +85,7 @@ class EdgeLite {
  public:
   explicit EdgeLite(EdgeTransport& t) : _t(t) {
     _t.onBinary(&EdgeLite::binaryThunk, this);
+    _t.onText(&EdgeLite::textThunk, this);  // a text frame on a compact session is invalid_frame (spec 4)
     _t.onDisconnect(&EdgeLite::disconnectThunk, this);
   }
 
@@ -124,6 +125,8 @@ class EdgeLite {
     return true;
   }
   void setFirmwareVersion(const char* fw) { _fw = fw; }
+  // The largest frame body hello announces (max_rx, spec 3.8); it may only lower EDGE_LITE_MAX_RX (0 = that).
+  void setMaxRx(uint16_t bytes) { _maxRx = (bytes && bytes < EDGE_LITE_MAX_RX) ? bytes : (uint16_t)EDGE_LITE_MAX_RX; }
   void onStatus(void (*cb)(EdgeLiteStatus, uint8_t code)) { _onStatus = cb; }
   void setLogger(void (*log)(const char* line)) { _log = log; }
 
@@ -236,6 +239,7 @@ class EdgeLite {
   // ---- helpers ----
   static void binaryThunk(void* ctx, const uint8_t* d, size_t n) { static_cast<EdgeLite*>(ctx)->onFrame(d, n); }
   static void disconnectThunk(void* ctx, int http) { static_cast<EdgeLite*>(ctx)->onDisconnect(http); }
+  static void textThunk(void* ctx, const char*, size_t) { static_cast<EdgeLite*>(ctx)->badFrame(); }
 
   bool addProfileHandler(uint8_t res, uint8_t cmd, EdgeHandlerPlain p, EdgeHandlerCtx c, void* ctx) {
     if (_cmdCount >= EDGE_LITE_MAX_COMMANDS) return false;
@@ -307,6 +311,7 @@ class EdgeLite {
   void sendHello();
   size_t capabilities(char* out, size_t cap);  // the dynamic capability document; returns its length
   void onFrame(const uint8_t* d, size_t n);
+  void badFrame();
   void onWelcome(const uint8_t* b, size_t n);
   void onCommand(const uint8_t* b, size_t n);
   void onRecheckItems(const uint8_t* p, uint8_t count);
@@ -350,6 +355,7 @@ class EdgeLite {
   bool _pingSent = false, _slowRetry = false;
   uint32_t _boot = 0, _gen = 0, _epoch = 0, _hseq = 0, _sseq = 0, _highestSeq = 0;
   uint16_t _hbS = 120;
+  uint16_t _maxRx = EDGE_LITE_MAX_RX;
   uint8_t _welcomes = 0, _window = 8;
   Bucket _live, _replay;
   void (*_onStatus)(EdgeLiteStatus, uint8_t) = nullptr;
@@ -599,7 +605,7 @@ inline void EdgeLite::sendHello() {
   b[n++] = 1;  // codec_version
   b[n++] = _profile ? 0x01 : 0x02;
   be16(b + n, EDGE_LITE_HEARTBEAT_S), n += 2;
-  be16(b + n, EDGE_LITE_MAX_RX), n += 2;
+  be16(b + n, _maxRx), n += 2;
   be32(b + n, _boot), n += 4;
   be32(b + n, 0), n += 4;  // generation: no store
   if (_profile) {
@@ -650,13 +656,21 @@ inline void EdgeLite::sendHello() {
 // --- inbound ---
 
 inline void EdgeLite::onFrame(const uint8_t* d, size_t n) {
-  if (n < 3) return;
+  // The length must match the message, and only MCP frames (never sent to Lite) may use the extended length.
+  if (n < 3) return badFrame();
   uint8_t op = d[0];
   size_t len = rd16(d + 1), hl = 3;
-  if (len == 0xFFFF || len != n - hl) return;  // never sent to a device: ignore
+  if (len == 0xFFFF || len != n - hl) return badFrame();
   const uint8_t* b = d + hl;
   _lastRx = _t.millis();
   _pingSent = false;
+  if (len > _maxRx) {  // over the max_rx this device announced: refused, the connection stays (spec 3.8)
+    logCode(2, 3, (uint32_t)len);
+    uint8_t* e = body();
+    e[0] = 3, e[1] = 0;  // error frame_too_large
+    send(0x06, 2);
+    return;
+  }
   switch (op) {
     case 0x02:
       onWelcome(b, len);
@@ -692,6 +706,18 @@ inline void EdgeLite::onFrame(const uint8_t* d, size_t n) {
     default:
       break;  // rekey, ota, mcp: not in Lite
   }
+}
+
+// A frame that breaks the framing rules (spec 3.1, 4): error invalid_frame, then close and reconnect.
+inline void EdgeLite::badFrame() {
+  if (_phase != Phase::Hello && _phase != Phase::Ready) return;
+  logCode(1, 1, 0);  // invalid_frame
+  uint8_t* b = body();
+  b[0] = 1, b[1] = 0;
+  send(0x06, 2);
+  _t.close();
+  status(EdgeLiteStatus::Disconnected, 7);  // protocol_error
+  scheduleRetry(0);
 }
 
 inline void EdgeLite::onWelcome(const uint8_t* b, size_t n) {
@@ -785,10 +811,14 @@ inline void EdgeLite::onCommand(const uint8_t* b, size_t n) {
   if (n < 21) return;  // seq, epoch, key, ttl_ms, res, cmd, flags
   uint32_t seq = rd32(b), epoch = rd32(b + 4);
   const uint8_t* ck = b + 8;
+  uint16_t ttl = rd16(b + 16);
   uint8_t res = b[18], cmd = b[19], flags = b[20];
   const uint8_t* args = b + 21;
   size_t argsLen = n - 21;
   if (_phase != Phase::Ready || epoch != _epoch) return refuse(seq, 17);  // stale_session
+  // Admission deadline: expired when the time since receipt >= ttl_ms. Lite runs a command as it arrives, so only
+  // ttl_ms 0 has passed (reliability spec 3.5).
+  if (ttl == 0) return refuse(seq, 18);  // expired
   if (seq > _highestSeq) _highestSeq = seq;
   if (Answer* a = findAnswer(ck)) {
     // Already ran (an earlier attempt): answer from the record, without running it again.
@@ -798,31 +828,41 @@ inline void EdgeLite::onCommand(const uint8_t* b, size_t n) {
   Cmd* c = findCmd(res, cmd);
   if (!c || !c->h.set()) return refuse(seq, 30);  // not_accepted
   if ((flags & 2) && c->latestSeq > seq) return refuse(seq, 20);  // superseded
-  EdgeArgs a(args, argsLen, argsSpec(res, cmd));
+  const EdgeValueSpec* as = argsSpec(res, cmd);
+  EdgeArgs a(args, argsLen, as);
+  if (as) {  // a profile's required fields must be there (spec 2.3): refused invalid_args, not executed
+    for (uint8_t i = 0; i < as->count; ++i)
+      if ((as->fields[i].flags & kEdgeFieldRequired) && !a.has(as->fields[i].n)) return refuse(seq, 28);
+  }
   EdgeResult r;
   bool ok = c->h.call(a, r);
   if (flags & 2) c->latestSeq = seq;
   uint8_t out[EDGE_LITE_TX / 2];
   const EdgeValueSpec* rs = resultSpec(res, cmd);
   int len = r.write(rs, !rs || !rs->fixed, out, sizeof(out));
-  if (len < 0) len = 0, ok = false;
+  // A result too large for the handler's buffer or a frame is answered without it, result_truncated (spec 3.5.4).
+  bool truncated = len == -2 || (len > 0 && (size_t)len > EDGE_LITE_TX - 3 - 7);
+  if (truncated) len = 0;
+  else if (len < 0) len = 0, ok = false;  // a value that does not fit its field
   Answer& slot = _answers[_answerNext];
   _answerNext = (uint8_t)((_answerNext + 1) % EDGE_LITE_ANSWERS);
   slot.used = true;
   memcpy(slot.ck, ck, 8);
   slot.seq = seq, slot.res = res, slot.cmd = cmd, slot.failed = !ok;
-  slot.truncated = len > EDGE_LITE_RESULT_INLINE;
+  slot.truncated = truncated || len > EDGE_LITE_RESULT_INLINE;
   slot.len = slot.truncated ? 0 : (uint8_t)len;
   if (!slot.truncated) memcpy(slot.result, out, (size_t)len);
-  sendAnswer(0x11, seq, res, cmd, 0, !ok, false, false, ok ? nullptr : r.failure(), out, (size_t)len);
+  sendAnswer(0x11, seq, res, cmd, 0, !ok, false, truncated, ok ? nullptr : r.failure(), out, (size_t)len);
 }
 
 inline void EdgeLite::onRecheckItems(const uint8_t* p, uint8_t count) {
   for (uint8_t i = 0; i < count; ++i, p += 21) {
-    uint32_t seq = rd32(p), boot = rd32(p + 8);
+    uint32_t seq = rd32(p), gen = rd32(p + 4), boot = rd32(p + 8);
     const uint8_t* ck = p + 12;
     uint8_t tracking = p[20];
-    if (Answer* a = findAnswer(ck)) {
+    if (gen != _gen) {  // another generation: checked first (reliability spec 4.5)
+      sendAnswer(0x13, seq, 255, 255, 4, false, false, false, nullptr, nullptr, 0);  // forgotten
+    } else if (Answer* a = findAnswer(ck)) {
       sendAnswer(0x13, seq, a->res, a->cmd, a->failed ? 1 : 0, a->failed, false, a->truncated, nullptr, a->result, a->truncated ? 0 : a->len);
     } else if (tracking == 0 && boot == _boot && seq > _highestSeq) {
       sendAnswer(0x13, seq, 255, 255, 3, false, false, false, nullptr, nullptr, 0);  // not_executed
@@ -956,6 +996,7 @@ inline EdgeLiteEmit EdgeLite::emitAt(uint8_t res, uint8_t ev, const EdgeFieldsBa
   int len = 0;
   if (payload) {
     len = payload->write(eventSpec(res, ev), false, buf, sizeof(buf));
+    if (len == -2 && !payload->overflow()) return EdgeLiteEmit::RejectedSize;
     if (len < 0) return EdgeLiteEmit::NotAccepted;
     if (len > EDGE_LITE_RECORD_BYTES) return EdgeLiteEmit::RejectedSize;
   } else if (const EdgeValueSpec* s = eventSpec(res, ev)) {

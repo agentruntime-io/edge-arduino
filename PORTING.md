@@ -500,6 +500,15 @@ connection, and a text frame means JSON.
 - **`max_rx`** in hello says the largest frame the device can receive; the server cuts recheck and journal_ack lists
   to fit.
 
+- **Framing errors close the connection.** A frame whose `len` does not match the message, an extended length on a
+  frame other than MCP, or a text frame on a compact session: send `error invalid_frame`, close, and reconnect with
+  the backoff. A frame larger than the `max_rx` the device announced is refused `frame_too_large` and the connection
+  stays.
+- **Receive checks** are the same as in JSON, in the same order: another epoch `stale_session`; `ttl_ms` 0 `expired`
+  (expired when the time since receipt ≥ `ttl_ms`); then dedupe by `ck`. A profile command missing a required field
+  is refused `invalid_args` and not run. A result that does not fit the device's buffer or a frame is answered with
+  `result_truncated` and no result. Recheck items of another generation answer `forgotten` before anything else.
+
 `test/vectors/compact_frames.json` holds byte-exact frames for each opcode. They are the same vectors the server's
 codec is tested with, and `test/host/test_lite.cpp` checks the Lite build against them.
 
