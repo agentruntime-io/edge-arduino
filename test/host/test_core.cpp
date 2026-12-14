@@ -260,17 +260,64 @@ TEST(ping_answered_with_pong) {
 }
 
 TEST(pings_keep_the_connection_and_silence_drops_it) {
+  // Compact protocol spec 5: the relay sends no pings. The client pings after H without a frame (H from the welcome,
+  // 120 s by default); a pong keeps the connection; nothing for H + 30 s is a dead connection.
   Rig r;
   r.up();
-  for (int i = 0; i < 120; ++i) {  // an hour of pings every 30 s
-    r.advance(30000, 1000);
-    r.t.recv(R"({"v":2,"type":"ping"})");
+  for (int i = 0; i < 30; ++i) {  // an hour: the client pings every 120 s and the server answers
+    size_t before = r.t.sent.size();
+    r.advance(120000, 1000);
+    int pings = 0;
+    for (size_t k = before; k < r.t.sent.size(); ++k)
+      if (r.t.sent[k] == R"({"v":2,"type":"ping"})") ++pings;
+    CHECK_EQ(pings, 1);
+    r.t.recv(R"({"v":2,"type":"pong"})");
   }
   CHECK_EQ(r.t.connectCalls, 1);
   CHECK(r.c.ready());
-  r.advance(91000, 1000);  // no frame for 90 s: dead connection
+  size_t sent = r.t.sent.size();
+  r.advance(60000, 1000);  // no ping before H
+  for (size_t k = sent; k < r.t.sent.size(); ++k) CHECK(r.t.sent[k] != R"({"v":2,"type":"ping"})");
+  r.advance(91000, 1000);  // the ping at H goes unanswered; at H + 30 s the connection is dead
   CHECK(!r.c.ready());
   CHECK(r.t.connectCalls == 2 || r.c.retryDelayMs() <= 2000);
+}
+
+TEST(welcome_heartbeat_sets_the_ping_interval) {
+  Rig r;
+  r.c.setHeartbeat(45);
+  r.c.loop();
+  r.t.open();
+  r.c.loop();
+  JsonDocument h = parse(r.t.sent[0]);
+  CHECK_EQ(h["heartbeat_s"].as<int>(), 45);
+  CHECK(h["max_rx"].as<int>() > 0);
+  r.t.recv(R"({"v":2,"type":"welcome","epoch":1,"generation":1,"endpoint_id":"ep_test","accepted":{"relay1":["set_relay"]},"heartbeat_s":45})");
+  r.c.loop();
+  CHECK_EQ((long long)r.c.heartbeatMs(), 45000LL);
+  size_t sent = r.t.sent.size();
+  r.advance(44000, 1000);
+  CHECK_EQ(r.t.sent.size(), sent);
+  r.advance(2000, 1000);
+  CHECK_EQ(r.t.last(), std::string(R"({"v":2,"type":"ping"})"));
+}
+
+TEST(profile_replaces_capabilities_in_hello) {
+  static const EdgeProfileRef prof{1042u, 3u, {0x92, 0x4d, 0x33, 0x60, 0x1f, 0xda, 0x95, 0x5e}};
+  Rig r;
+  r.c.useProfile(prof);
+  r.c.loop();
+  r.t.open();
+  r.c.loop();
+  JsonDocument h = parse(r.t.sent[0]);
+  CHECK(h["capabilities"].isNull());
+  CHECK_EQ(h["profile"]["number"].as<int>(), 1042);
+  CHECK_EQ(h["profile"]["version"].as<int>(), 3);
+  CHECK_EQ(h["profile"]["hash"].as<std::string>(), std::string("924d33601fda955e"));
+  r.t.recv(R"({"v":2,"type":"welcome","epoch":1,"generation":1,"endpoint_id":"ep_test","accepted":{"relay1":["set_relay"]}})");
+  r.c.loop();
+  std::string a = r.command("cmd_p", R"({"on":true})");
+  CHECK_EQ(a, std::string(R"({"v":2,"type":"ack","id":"cmd_p","status":"done","result":{"relay":true}})"));
 }
 
 // ---- 4. Commands: ack, dedup, ttl ----------------------------------------------------------------------------

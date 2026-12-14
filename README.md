@@ -86,6 +86,46 @@ void loop() {
 A workflow step then calls the `devices` tools: `device_command` with `set_relay {"on": true}` switches the relay and
 returns the device's answer; a device trigger on `button_pressed` starts a workflow.
 
+## Lite build: compact protocol, small boards
+
+`#include <AgentRuntimeEdgeLite.h>` instead of `AgentRuntimeEdge.h` gives the Lite build: the compact binary protocol
+(`op u8, len u16` frames, numbered resources, commands and events, typed values), the device-driven heartbeat, commands
+with dedupe and recheck answers, plain and desired state, and acknowledged events kept in RAM. It is header-only and
+uses no ArduinoJson: a sketch that includes only this header compiles and links no JSON code
+(`scripts/compile-boards.sh` fails a Lite build whose linker map names ArduinoJson). It does not have the persistent
+journal and outbox, OTA, MQTT, provisioning or key rotation; a command the platform tracks in a journal is refused
+`journal_required` and never executed. Use the full build for those.
+
+Two ways to describe the device:
+
+- **Profile mode** (`examples/LiteRelayButton`). Publish a profile in the Console (**Devices > Profiles**) and download
+  its Arduino header. The board sends only the profile's number, version and an 8-byte hash; field names never go
+  over the air and values are fixed-width where the fields allow it.
+
+  ```cpp
+  #include <AgentRuntimeEdgeLite.h>
+  #include "relay_button_profile.h"   // generated from the published profile
+  namespace P = RelayButton::Relay1;
+  AgentRuntimeEdgeLite edge;
+  // setup():
+  edge.useProfile(RelayButton::kProfile);
+  edge.onCommand(P::index, P::SetRelay::id, [](const EdgeArgs& a, EdgeResult& r) {
+    r.set(P::SetRelay::Result::Relay, a.getBool(P::SetRelay::On));
+    return true;
+  });
+  edge.begin(EDGE_KEY);               // loop(): edge.loop();
+  ```
+
+- **Dynamic mode** (`examples/LiteDynamicRelay`). Describe resources in the sketch with JSON Schema strings, as in the
+  full build; values travel as CBOR maps with text keys. **Save as profile** in the Console turns a described device
+  into a profile.
+
+Sizes are set at compile time with `#define`s placed before the `#include` (`src/edge/lite/EdgeLiteConfig.h`:
+resources, commands, events, the receive and send buffers, the RAM outbox, the answer window). The settings are part
+of the class's link name, so two files built with different settings fail to link instead of misbehaving.
+
+LITE_SIZES_TABLE
+
 ## Upgrading from 0.1.x
 
 Version 2 of the protocol changes what goes over the wire, and the platform speaks only version 2, so update every
@@ -361,6 +401,8 @@ out of the welcome with error `unsupported_transport`.
 | `edge.beginProvisioned(provisioningKey, host, port)` (ESP32) | Use the key stored in NVS, else trade the provisioning key for one once (see above) |
 | `edge.forgetStoredKey()`, `edge.hasKey()`, `edge.enrollmentPending()` | Provisioning state |
 | `edge.setKey(key)`, `edge.setFirmwareVersion(fw)`, `edge.end()` | With a key store, `setKey()` also stores the key |
+| `edge.setHeartbeat(seconds)`, `edge.heartbeatMs()` | The board pings after this long without a frame from the platform (the platform keeps it within 30-240 s; default 120) and reconnects after another 30 s of silence. Battery boards ask for more |
+| `edge.useProfile(Gen::kProfile)` | Announce a published profile (number, version, hash from its generated header) instead of the capability document. Declare the same resources and commands with `device()` as before; they no longer go over the air (see `profiles/`) |
 | `edge.useKeyStore(store)` (before `begin(key)`), `edge.rotatesKeys()` | Automatic key rotation for a compiled-in key (see above) |
 | `edge.enableOta(product, publicKeyPem, securityVersion)` (ESP32) | Signed over-the-air updates (see above); other boards: `EdgeClient::enableOta(…, platform)` with an `EdgeOtaPlatform` |
 | `edge.addOtaKey(pem)`, `edge.onOta(cb, retryAfterS = 900)`, `edge.ota()` | Second trusted key; defer offers; state (`ota()->phase()`, `securityVersion()`) |

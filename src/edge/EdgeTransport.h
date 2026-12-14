@@ -15,6 +15,10 @@ class EdgeTransport {
   // NUL-terminated.
   typedef void (*TextHandler)(void* ctx, const char* data, size_t len);
 
+  // Called for every complete binary frame received (a compact codec session, compact protocol spec 3). `data` is
+  // valid only during the call.
+  typedef void (*BinaryHandler)(void* ctx, const uint8_t* data, size_t len);
+
   // Called by the adapter when an open connection drops or a connection attempt fails. `httpStatus` is the HTTP
   // status of a refused WebSocket handshake (for example 401 or 503), or 0 when there is none (network error, TLS
   // failure, socket closed after the handshake).
@@ -33,6 +37,13 @@ class EdgeTransport {
 
   // Send one text frame. Returns false when it could not be sent.
   virtual bool sendText(const char* data, size_t len) = 0;
+
+  // Send one binary frame (the compact codec). Adapters that carry only text return false.
+  virtual bool sendBinary(const uint8_t* data, size_t len) {
+    (void)data, (void)len;
+    return false;
+  }
+  virtual void onBinary(BinaryHandler cb, void* ctx) { (void)cb, (void)ctx; }
 
   // Do network work and deliver received frames and disconnects through the handlers. Called from EdgeClient::loop().
   virtual void poll() = 0;

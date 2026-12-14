@@ -1,0 +1,30 @@
+{
+  "name": "Garden thermometer",
+  "description": "A sleepy temperature sensor that wakes on an interval: the MqttSleepySensor example.",
+  "resources": [
+    {
+      "index": 0,
+      "key": "sensor1",
+      "name": "Garden thermometer",
+      "commands": [
+        {
+          "id": 1,
+          "name": "set_interval",
+          "class": "undoable",
+          "args": [{"n": 1, "name": "minutes", "type": "uint16", "required": true, "min": 1, "max": 1440, "description": "Minutes between readings"}],
+          "result": [{"n": 1, "name": "interval_min", "type": "uint16"}],
+          "description": "Set how often the sensor wakes and reads"
+        }
+      ],
+      "events": [
+        {
+          "id": 1,
+          "name": "reading",
+          "fields": [{"n": 1, "name": "celsius", "type": "float32"}],
+          "description": "A temperature reading"
+        }
+      ],
+      "state": {"fields": [{"n": 1, "name": "celsius", "type": "float32"}, {"n": 2, "name": "interval_min", "type": "uint16"}]}
+    }
+  ]
+}

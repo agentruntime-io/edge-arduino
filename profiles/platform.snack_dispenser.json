@@ -1,0 +1,35 @@
+{
+  "name": "Snack dispenser",
+  "description": "A dispenser with a command journal and a persistent outbox: the ReliableDispenser example.",
+  "resources": [
+    {
+      "index": 0,
+      "key": "dispenser",
+      "name": "Snack dispenser",
+      "commands": [
+        {
+          "id": 1,
+          "name": "dispense",
+          "class": "final",
+          "delivery": "confirmed",
+          "max_trigger_age_s": 120,
+          "result": [{"n": 1, "name": "items_total", "type": "uint32"}],
+          "description": "Dispense one item"
+        },
+        {
+          "id": 2,
+          "name": "set_speed",
+          "class": "undoable",
+          "delivery": "desired_state",
+          "args": [{"n": 1, "name": "rpm", "type": "uint16", "required": true, "min": 0, "max": 3000}],
+          "result": [{"n": 1, "name": "rpm", "type": "uint16"}],
+          "description": "Set the motor speed"
+        }
+      ],
+      "events": [
+        {"id": 1, "name": "door_opened", "durability": "persistent", "description": "The service door opened"},
+        {"id": 2, "name": "temperature", "max_age_s": 600, "fields": [{"n": 1, "name": "c", "type": "float32"}]}
+      ]
+    }
+  ]
+}

@@ -42,3 +42,10 @@ echo "-- over-the-air updates"
   "$ROOT/src/edge/EdgeClient.cpp" "$ROOT/src/edge/EdgeReliability.cpp" "$ROOT/src/edge/EdgeOta.cpp" "$ROOT/src/edge/EdgeOtaManifest.cpp" \
   "$ROOT/test/host/test_ota.cpp" "$MBEDTLS_LIB" -o "$ROOT/build/test_ota$EXE" $LIBS $MBEDTLS_LIBS
 "$ROOT/build/test_ota$EXE" "$ROOT/test/vectors/ota_vectors.json"
+echo
+
+# The Lite build (compact codec, profiles, typed values) without ArduinoJson on the include path: it must compile
+# and pass with no JSON library at all. The vectors are the relay's (agentruntime-mcp-go relay/edgecodec testdata).
+echo "-- lite (compact protocol, no ArduinoJson)"
+"$CXX" $CXXFLAGS -I "$ROOT/src" -I "$ROOT/test/host" "$ROOT/test/host/test_lite.cpp" -o "$ROOT/build/test_lite$EXE"
+"$ROOT/build/test_lite$EXE"

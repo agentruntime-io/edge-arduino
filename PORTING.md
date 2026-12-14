@@ -134,7 +134,7 @@ another `v` and frame types you do not know.
 | Step | You send | You receive |
 |---|---|---|
 | After connecting | `{"v":2,"type":"hello","fw":"…","device":{…},"capabilities":{…}}` | `{"v":2,"type":"welcome","endpoint_id":"ep_…","epoch":7,"generation":1,"accepted":{…},"pending":{…},"limits":{…}}` |
-| Every 30 s (WebSocket) | `{"v":2,"type":"pong"}` (echo the ping's `id`) | `{"v":2,"type":"ping"}` |
+| After H seconds with no frame received (WebSocket; H = `welcome.heartbeat_s`, default 120) | `{"v":2,"type":"ping"}` | `{"v":2,"type":"pong"}` |
 | A command arrives | stages (journal-tracked only), then `{"v":2,"type":"ack","id":"…","status":"done","result":{…}}` or a refusal | `{"v":2,"type":"command","id":"cmd_…","seq":41,"epoch":7,"resource":"relay1","command":"set_relay","args":{…},"ttl_ms":10000,"journal":true,"order":"latest"}` |
 | A journal-tracked command runs | `{"v":2,"type":"stage","id":"…","stage":"received"}`, then `…"stage":"executing"}` | |
 | A command is refused before it ran | `{"v":2,"type":"error","code":"stale_session","message":"…","id":"cmd_…"}` | |
@@ -361,10 +361,12 @@ last 60 s, or the store did not open), `outbox_full`. A failed write makes the s
 - After `close` with `rotated` or `replaced`, wait at least 30 s (the key is dead, or another connection holds it).
   After `close` with `rekey` (you just acked a new key), reconnect at once with the new key.
   After `close` with `revoked`, stop reconnecting until the key is changed.
-- Drop the connection and reconnect when no frame arrives for 90 s (three missed pings), when the handshake does not
-  finish in 30 s, or when no `welcome` arrives within 30 s of `hello`. Over MQTT the server sends no pings: MQTT
-  keepalive (30 to 300 s) keeps the connection, so a transport that owns keepalive (`ownsKeepalive()`) skips the 90 s
-  rule.
+- Heartbeat (the device drives it): `hello` may ask for `heartbeat_s` (the server keeps it within 30-240 s) and
+  `welcome.heartbeat_s` gives the value H in force (default 120). Send `ping` once H seconds pass with no frame
+  received; any frame counts. Drop the connection and reconnect when nothing arrives for H + 30 s, when the handshake
+  does not finish in 30 s, or when no `welcome` arrives within 30 s of `hello`. The server never pings; it drops a
+  device silent for 2H + 30 s. Over MQTT, MQTT keepalive (30 to 300 s) keeps the connection, so a transport that owns
+  keepalive (`ownsKeepalive()`) skips the heartbeat.
 - Sleepy devices: the first `welcome` of a connection may carry `queued`, the number of queued commands the server
   sends now. Handle them, wait until every answer and record is out and acked (at most 5 s), then send
   `{"v":2,"type":"sleep","for_s":N}` (1 to 604800) and close the connection.
@@ -473,6 +475,33 @@ an `EdgeOtaPlatform` (slots, boot partition, persistent store, HTTPS download, r
   `low_memory` is an estimate (two mbedTLS sessions with 16 KB record buffers each, plus HTTP buffers); measure free
   heap during a download on a real board and raise the floor, or close the socket during the download, if it is
   tight. Not measured yet: no board was available when this was built.
+
+### The compact binary codec
+
+The same protocol also has a compact binary encoding, which the Lite build (`AgentRuntimeEdgeLite.h`,
+`src/edge/lite/`) speaks. The meaning of every message is the same as above; only the bytes differ. The server picks
+the codec from the first frame: a binary frame whose first byte is `0x01` (hello) means compact for the whole
+connection, and a text frame means JSON.
+
+- **Frame:** `op` (1 byte), `len` (2 bytes, big-endian), then `len` bytes of body, sent as one WebSocket binary frame.
+  Only MCP frames (`0x40`, `0x41`) may use the extended length (`len` = `0xFFFF`, then 4 bytes).
+- **Opcodes:** hello `0x01`, welcome `0x02`, ping `0x03`, pong `0x04`, close `0x05`, error `0x06`, sleep `0x07`,
+  health `0x08`, command `0x10`, ack `0x11`, stage `0x12`, outcome `0x13`, recheck `0x14`, journal_ack `0x15`,
+  event `0x20`, event_ack `0x21`, events_dropped `0x22`, state `0x23`, desired `0x24`, rekey `0x30`/`0x31`, OTA
+  `0x38`-`0x3A`, MCP `0x40`/`0x41`.
+- **Numbers instead of names:** resources are indexes, and commands, events and fields are numbers (1-255). They come
+  from a published profile (hello carries its number, version and an 8-byte hash) or, in dynamic mode, from the
+  order of the capability document the device sends in hello.
+- **Commands** carry `seq` and an 8-byte command key (the first 8 bytes of SHA-256 of the command id) instead of the
+  id. Dedupe, the answer window and the journal key on the command key; acks and outcomes name the `seq`.
+- **Values:** with a profile, a value whose fields are all fixed-width (or strings up to 255 bytes) is positional
+  (a presence bitmap for optional fields, then the fields in number order); any other value is a CBOR map keyed by
+  field number. In dynamic mode values are CBOR maps with text keys.
+- **`max_rx`** in hello says the largest frame the device can receive; the server cuts recheck and journal_ack lists
+  to fit.
+
+`test/vectors/compact_frames.json` holds byte-exact frames for each opcode. They are the same vectors the server's
+codec is tested with, and `test/host/test_lite.cpp` checks the Lite build against them.
 
 ## 4. Conformance checklist
 
@@ -589,7 +618,7 @@ lowered. "C++" names the constant in `src/edge/EdgeClient.h` (`EdgeProtocol::`).
 | Close `rotated` / `replaced` | at least 30 s (backoff step 5) | |
 | Close `server_shutdown` with `reconnect_after_ms` | exactly that long, no backoff step, no jitter (capped at 5 min) | |
 | 503 with `Retry-After` | min(Retry-After, 60 s) | `kRetryAfterMaxMs` |
-| No frame from the server (WebSocket) / handshake / welcome | 90 s / 30 s / 30 s | `kIdleTimeoutMs`, `kConnectTimeoutMs` |
+| Ping after no frame for / drop after / handshake / welcome | H (welcome `heartbeat_s`, default 120 s) / H + 30 s / 30 s / 30 s | `_heartbeatMs`, `kHeartbeatSlackMs`, `kConnectTimeoutMs` |
 | Commands waiting to run | 16 (more: `busy`, or `journal_busy` when journal-tracked) | `kMaxQueuedCommands` |
 | Volatile answers remembered | 32 per resource | `kDedupWindow` |
 | Acks and outcomes waiting for the next welcome | 16 (oldest dropped; the platform rechecks) | `kMaxPendingAnswers` |

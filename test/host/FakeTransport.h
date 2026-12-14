@@ -17,10 +17,13 @@ struct FakeTransport : public EdgeTransport {
   std::string host, path, auth;
   uint16_t port = 0;
   std::vector<std::string> sent;
+  std::vector<std::string> sentBin;  // binary frames (compact codec)
   std::vector<uint32_t> connectTimes;
 
   TextHandler th = nullptr;
   void* tctx = nullptr;
+  BinaryHandler bh = nullptr;
+  void* bctx = nullptr;
   DisconnectHandler dh = nullptr;
   void* dctx = nullptr;
 
@@ -38,6 +41,15 @@ struct FakeTransport : public EdgeTransport {
     if (!isOpen) return false;
     sent.emplace_back(data, len);
     return true;
+  }
+  bool sendBinary(const uint8_t* data, size_t len) override {
+    if (!isOpen) return false;
+    sentBin.emplace_back(reinterpret_cast<const char*>(data), len);
+    return true;
+  }
+  void onBinary(BinaryHandler cb, void* ctx) override {
+    bh = cb;
+    bctx = ctx;
   }
   void poll() override {}
   void onText(TextHandler cb, void* ctx) override {
@@ -67,5 +79,7 @@ struct FakeTransport : public EdgeTransport {
     dh(dctx, 0);
   }
   void recv(const std::string& s) { th(tctx, s.data(), s.size()); }
+  void recvBin(const std::string& s) { bh(bctx, reinterpret_cast<const uint8_t*>(s.data()), s.size()); }
+  std::string lastBin() const { return sentBin.empty() ? "" : sentBin.back(); }
   std::string last() const { return sent.empty() ? "" : sent.back(); }
 };

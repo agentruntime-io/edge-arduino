@@ -42,6 +42,12 @@ class EdgeEsp32Transport : public EdgeTransport {
     _onText = cb;
     _textCtx = ctx;
   }
+  // Compact codec sessions (compact protocol spec 3): binary frames.
+  bool sendBinary(const uint8_t* data, size_t len) override;
+  void onBinary(BinaryHandler cb, void* ctx) override {
+    _onBinary = cb;
+    _binaryCtx = ctx;
+  }
   void onDisconnect(DisconnectHandler cb, void* ctx) override {
     _onDisconnect = cb;
     _discCtx = ctx;
@@ -66,6 +72,8 @@ class EdgeEsp32Transport : public EdgeTransport {
   std::string _fragments;
   TextHandler _onText = nullptr;
   void* _textCtx = nullptr;
+  BinaryHandler _onBinary = nullptr;
+  void* _binaryCtx = nullptr;
   DisconnectHandler _onDisconnect = nullptr;
   void* _discCtx = nullptr;
 };

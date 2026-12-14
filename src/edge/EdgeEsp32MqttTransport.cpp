@@ -1,5 +1,8 @@
 // AgentRuntime Edge device library - ESP32 MQTT transport adapter (Edge Phase 4).
 // SPDX-License-Identifier: MIT
+#include "EdgeConfig.h"
+// Full (JSON) build only: compiled when ArduinoJson is on the include path (EdgeConfig.h).
+#if EDGE_WITH_JSON
 #if defined(ARDUINO_ARCH_ESP32)
 
 #include "EdgeEsp32MqttTransport.h"
@@ -168,3 +171,5 @@ void EdgeEsp32MqttTransport::onEvent(esp_mqtt_event_handle_t e) {
 }
 
 #endif  // ARDUINO_ARCH_ESP32
+
+#endif  // EDGE_WITH_JSON

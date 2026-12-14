@@ -1,5 +1,8 @@
 // AgentRuntime Edge device library - signed firmware manifests (over-the-air updates, Phase 5 part C).
 // SPDX-License-Identifier: MIT
+#include "EdgeConfig.h"
+// Full (JSON) build only: compiled when ArduinoJson is on the include path (EdgeConfig.h).
+#if EDGE_WITH_JSON
 #include "EdgeOtaManifest.h"
 
 #if EDGE_OTA_SUPPORTED
@@ -349,3 +352,5 @@ std::string EdgeOtaSha256::finishHex() {
 }
 
 #endif  // EDGE_OTA_SUPPORTED
+
+#endif  // EDGE_WITH_JSON
