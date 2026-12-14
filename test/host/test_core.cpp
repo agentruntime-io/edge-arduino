@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <algorithm>
 #include <functional>
 #include <string>
 #include <vector>
@@ -322,6 +323,34 @@ TEST(profile_replaces_capabilities_in_hello) {
 
 // ---- 4. Commands: ack, dedup, ttl ----------------------------------------------------------------------------
 
+TEST(refused_profile_waits_150_to_300_s_and_keeps_trying) {
+  static const EdgeProfileRef prof{901u, 1u, {0, 0, 0, 0, 0, 0, 0, 0}};
+  for (const char* code : {"unknown_profile", "profile_mismatch", "profile_not_allowed"}) {
+    Rig r;
+    r.c.useProfile(prof);
+    r.c.loop();
+    r.t.open();
+    r.c.loop();  // hello
+    r.t.recv(std::string(R"({"v":2,"type":"error","code":")") + code + R"(","message":"no"})");
+    r.t.drop();  // the server closes after the refusal
+    CHECK(std::find(r.statuses.begin(), r.statuses.end(), std::string("invalid_capabilities:") + code) != r.statuses.end());
+    CHECK(!r.c.stopped());
+    int calls = r.t.connectCalls;
+    r.advance(149000, 1000);
+    CHECK_EQ(r.t.connectCalls, calls);  // not before 150 s (random 0: exactly 150 s)
+    r.advance(2000, 1000);
+    CHECK_EQ(r.t.connectCalls, calls + 1);
+  }
+  // The next refusal after a welcome is a normal error, and the next connection drop a normal backoff.
+  Rig r;
+  r.up();
+  r.t.recv(R"({"v":2,"type":"error","code":"profile_mismatch"})");
+  r.t.drop();
+  int calls = r.t.connectCalls;
+  r.advance(3000, 100);
+  CHECK_EQ(r.t.connectCalls, calls + 1);
+}
+
 TEST(command_runs_and_acks_done_with_result) {
   Rig r;
   r.up();
@@ -384,6 +413,41 @@ TEST(expired_command_is_refused_and_not_run) {
   CHECK(e["code"] == "expired");
   CHECK(e["id"] == "cmd_exp");
   CHECK_EQ(r.runs, 0);
+}
+
+TEST(missing_required_arg_is_refused_and_not_run) {
+  Rig r;
+  r.up();
+  std::string a = r.command("cmd_req", R"({})");  // set_relay requires "on"
+  JsonDocument e = parse(a);
+  CHECK(e["type"] == "error");
+  CHECK(e["code"] == "invalid_args");
+  CHECK(e["id"] == "cmd_req");
+  CHECK_EQ(r.runs, 0);
+  a = r.command("cmd_noargs", "null");
+  CHECK(parse(a)["code"] == "invalid_args");
+  CHECK_EQ(r.runs, 0);
+  a = r.command("cmd_ok", R"({"on":true})");
+  CHECK(parse(a)["status"] == "done");
+}
+
+TEST(oversized_result_is_truncated_not_failed) {
+  Rig r;
+  r.relay->command("big", R"({"type":"object"})", "read_only", [](JsonObject, JsonObject result) {
+    const size_t half = EdgeProtocol::kMaxFrameBytes / 2 + 500;  // one JSON string holds at most 65535 characters
+    result["a"] = std::string(half, 'x');
+    result["b"] = std::string(half, 'x');
+    return true;
+  });
+  r.up(R"({"relay1":["big","set_relay"]})");
+  r.t.sent.clear();
+  r.t.recv(R"({"v":2,"type":"command","epoch":1,"seq":9,"id":"cmd_big","resource":"relay1","command":"big","args":{}})");
+  r.c.loop();
+  CHECK_EQ(r.t.last(), std::string(R"({"v":2,"type":"ack","id":"cmd_big","status":"done","result":null,"result_truncated":true})"));
+  r.t.recv(R"({"v":2,"type":"command","epoch":1,"seq":9,"id":"cmd_big","resource":"relay1","command":"big","args":{}})");
+  r.c.loop();
+  JsonDocument again = parse(r.t.last());
+  CHECK(again["replayed"] == true && again["result_truncated"] == true && again["result"].isNull());
 }
 
 TEST(queued_command_expires_while_waiting) {

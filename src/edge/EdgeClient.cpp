@@ -151,6 +151,16 @@ EdgeResource& EdgeResource::command(const char* name, const char* inputSchema, c
   c.tracking = options.tracking ? options.tracking : "";
   c.retry = options.retry ? options.retry : "";
   c.options.delivery = c.options.tracking = c.options.retry = nullptr;  // the copies above are used
+  // The required args, read once: a command missing one is refused invalid_args (not run). No other schema rule is
+  // checked on the device.
+  if (!c.schema.empty()) {
+    JsonDocument filter;
+    filter["required"] = true;
+    JsonDocument sd;
+    if (!deserializeJson(sd, c.schema, DeserializationOption::Filter(filter)))
+      for (JsonVariantConst k : sd["required"].as<JsonArrayConst>())
+        if (k.is<const char*>()) c.required.push_back(k.as<const char*>());
+  }
   _commands.push_back(c);
   return *this;
 }
@@ -1012,6 +1022,12 @@ void EdgeClient::handleDisconnect(int httpStatus) {
   _closeReason.clear();
   _closeHint = false;
   scheduleRetry();
+  if (_profileRefused) {
+    _profileRefused = false;
+    _waitMs = kProfileRefusalMinMs + _t.random32() % (kProfileRefusalMinMs + 1);
+    log("profile refused: reconnecting in %lu ms", (unsigned long)_waitMs);
+    return;
+  }
   if (retryAfter) {
     // A draining router answers 503 with Retry-After: wait that long, at most 60 s.
     _waitMs = retryAfter < kRetryAfterMaxMs ? retryAfter : kRetryAfterMaxMs;
@@ -1099,6 +1115,15 @@ void EdgeClient::handleText(const char* data, size_t len) {
     // An error naming an outbox record: transient refusals keep the record for a resend (section 2.3).
     if (id && *id && handleRecordError(id, code ? code : "", d["retry_after_ms"].as<uint32_t>())) return;
     log("server error %s: %s", code ? code : "?", d["message"].as<const char*>() ? d["message"].as<const char*>() : "");
+    if (_phase == Phase::Hello && code &&
+        (!strcmp(code, "unknown_profile") || !strcmp(code, "profile_mismatch") || !strcmp(code, "profile_not_allowed"))) {
+      // The platform refused the hello's profile (compact protocol spec 2.6): the firmware or the profile must change,
+      // so the next attempt waits 150-300 s; the client does not stop for good.
+      _profileRefused = true;
+      _lastError = code;
+      status(EdgeStatus::InvalidCapabilities, code);
+      return;
+    }
     status(EdgeStatus::ServerError, code ? code : "");
   } else if (!strcmp(type, "close")) {
     const char* reason = d["reason"].as<const char*>();
@@ -1381,6 +1406,13 @@ void EdgeClient::handleCommand(const Queued& q) {
     sendAnswer(f);
     return;
   }
+  // 6b. Required args (the input schema's "required" list): refused, not run.
+  for (const std::string& req : c->required) {
+    if (d["args"].as<JsonObjectConst>()[req.c_str()].isNull()) {
+      sendRefusal(id, "invalid_args", ("missing required field " + req).c_str());
+      return;
+    }
+  }
   if (journal) {
     runJournaled(d, r, c, id, seq, k);
     return;
@@ -1411,9 +1443,9 @@ void EdgeClient::handleCommand(const Queued& q) {
   std::string frame;
   serializeJson(a, frame);
   if (frame.size() > kMaxFrameBytes) {
-    a.remove("result");
-    a["status"] = "failed";
-    a["error"] = "result_too_large";
+    // Too large for a frame: answered without the result, as the journal path does (compact protocol spec 3.5.4).
+    a["result"] = nullptr;
+    a["result_truncated"] = true;
     frame.clear();
     serializeJson(a, frame);
   }

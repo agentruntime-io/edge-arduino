@@ -63,6 +63,7 @@ static const uint32_t kStateIntervalMs = 1000;           // per resource
 static const uint32_t kBackoffMinMs = 1000;
 static const uint32_t kBackoffMaxMs = 60000;
 static const uint32_t kRetryAfterMaxMs = 60000;          // a 503 Retry-After is followed up to 60 s
+static const uint32_t kProfileRefusalMinMs = 150000;     // a refused profile is retried after 150-300 s
 static const uint32_t kIdleTimeoutMs = 90000;            // before the welcome: no frame from the server
 // Heartbeat (compact protocol spec 5): the client pings after H without a frame (H from the welcome, default 120 s)
 // and reconnects when nothing arrives for H + 30 s. The relay sends no pings.
@@ -272,6 +273,7 @@ class EdgeResource {
   friend class EdgeClient;
   struct Command {
     std::string name, description, cls, schema;
+    std::vector<std::string> required;  // the input schema's "required" list, read once at declaration
     EdgeCommandHandler handler;
     EdgeCommandOptions options;
     std::string delivery, tracking, retry;  // copies of the option strings
@@ -375,7 +377,7 @@ class EdgeClient {
   // profile {number, version, hash} from the generated header's kProfile. Declare the same resources, commands and
   // events with device() as before: the client still dispatches by name and checks the declarations, but they do not
   // go over the air. The platform refuses a profile it does not know (unknown_profile, profile_mismatch,
-  // profile_not_allowed: InvalidCapabilities with the code).
+  // profile_not_allowed: InvalidCapabilities with the code); the client then tries again after 150-300 s.
   void useProfile(const EdgeProfileRef& profile) { _profile = &profile; }
 
   // Signed over-the-air updates (Phase 5 part C, EdgeOta.h). product: the name compiled into this firmware;
@@ -593,6 +595,7 @@ class EdgeClient {
   const EdgeProfileRef* _profile = nullptr;
   uint16_t _heartbeatAskS = 0;
   uint32_t _maxRx = (uint32_t)EdgeProtocol::kMaxFrameBytes;
+  bool _profileRefused = false;  // the hello's profile was refused: the next attempt waits 150-300 s
   bool _pingSent = false;
   std::string _closeReason;   // reason of the last close frame on this connection
   uint32_t _closeHintMs = 0;  // close server_shutdown: reconnect_after_ms

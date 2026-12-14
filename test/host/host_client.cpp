@@ -395,12 +395,7 @@ int main(int argc, char** argv) {
     // Resource "types" of the codec checks (PORTING.md section 4), declared after relay1: echo, mixed, big.
     auto& types = edge.device("types", "Codec check commands");
     types.command("echo", HostSchemas::kEcho, "read_only", [](JsonObject args, JsonObject result) {
-      // The full build does not check args against the schema; the closest it can answer to a missing required
-      // field is an ack failed with invalid_args (the compact spec wants a refusal: see PORTING.md, C6).
-      if (!args["b"].is<bool>()) {
-        result["error"] = "invalid_args";
-        return false;
-      }
+      // A missing b (required by the schema) is refused invalid_args by the library before this runs.
       for (JsonPair kv : args) result[kv.key()] = kv.value();
       return true;
     });

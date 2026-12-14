@@ -241,16 +241,23 @@ meaning **definitely not executed**):
 6. **Reservation** (journal-tracked): a reusable slot (`journal_full` when none), two write tokens from the flash
    budget (`journal_busy`), a healthy store (`storage_failed`; also without a persistent journal).
 7. **Run.** Unknown resource or command, or `args` not an object: `ack` `failed` with `unknown_resource`,
-   `unknown_command` or `invalid_args`. Volatile: run the handler and `ack`. Journal-tracked: send `stage received`,
+   `unknown_command` or `invalid_args`. A field of the input schema's `required` list missing from `args`: refused
+   `invalid_args` (an `error` frame; not executed). The device checks no other schema rule. Volatile: run the handler
+   and `ack`; a result that would put the `ack` over the frame cap is answered with the handler's status,
+   `result: null` and `result_truncated: true`. Journal-tracked: send `stage received`,
    commit the journal entry as executing (the **intent**; a failed write refuses `storage_failed`), send
    `stage executing`, run the handler, commit the **outcome**, then `ack` with `recorded: true`. If the outcome write
    fails, `ack` the true status with `recorded: false`; the entry stays executing on flash, so after a reboot it reads
    interrupted (uncertain), never failed.
 
-Ack error codes (`ack.error`): `unknown_resource`, `unknown_command`, `invalid_args`, `busy` (more than 16 commands
-waiting), `result_too_large`, `failed` (the handler returned false without a message), or the handler's own message.
-Refusal codes (`error.code`, not executed): `stale_session`, `expired`, `stale_command`, `superseded`, `journal_full`,
-`journal_busy`, `storage_failed`.
+Ack error codes (`ack.error`): `unknown_resource`, `unknown_command`, `invalid_args` (`args` not an object), `busy`
+(more than 16 commands waiting), `failed` (the handler returned false without a message), or the handler's own
+message. `result_too_large` is no longer sent: an oversized result is `result_truncated`, journal-tracked or not.
+Refusal codes (`error.code`, not executed): `stale_session`, `expired`, `stale_command`, `superseded`, `invalid_args`
+(a required field missing), `journal_full`, `journal_busy`, `storage_failed`.
+
+A hello refused for its profile (`error` `unknown_profile`, `profile_mismatch` or `profile_not_allowed`, then a
+close) is retried after a random 150-300 s; the client keeps trying (status `InvalidCapabilities` with the code).
 
 ### Recheck
 
