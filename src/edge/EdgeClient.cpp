@@ -9,9 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#ifndef EDGE_ARDUINO_VERSION
-#define EDGE_ARDUINO_VERSION "0.3.0"
-#endif
+#include "EdgeVersion.h"
 
 namespace EdgeProtocol {
 

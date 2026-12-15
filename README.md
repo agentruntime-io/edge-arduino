@@ -4,13 +4,19 @@ Connect a board to [AgentRuntime](https://agentruntime.io). Workflows and agents
 workflows, and its last reported state is kept. The board keeps one outbound TLS WebSocket to the platform: no
 tunnel, no broker, no inbound port.
 
-**Status:** 0.3.0 adds **ESP8266** (NodeMCU, Wemos D1 mini; compiled, not yet run on a board). Since 0.2.0 the library speaks **protocol version 2** (the Edge reliability release: a persistent command journal, an
+**Status:** 0.4.0 adds the **Lite build** (`AgentRuntimeEdgeLite.h`: the compact binary protocol, no ArduinoJson,
+no heap after `begin()`; see "Lite build") and moves the heartbeat to the board: the board sends the pings, the
+platform no longer does. It needs the platform release that ships with it; boards on 0.3.0 or older reconnect about
+every 90 seconds while idle on that platform, so update them (see "Upgrading from 0.3.x"). On ESP32, build the full
+build with the "Minimal SPIFFS" partition scheme; Lite fits the default partition. 0.3.0 added **ESP8266**
+(NodeMCU, Wemos D1 mini). Since 0.2.0 the library speaks **protocol version 2** (the Edge reliability release: a persistent command journal, an
 acknowledged event outbox, session epochs). `router.agentruntime.io` runs version 2 since 2026-12-12 and refuses
 0.1.x boards with `unsupported_version`, so update every board (see "Upgrading from 0.1.x"). Compiled for
 Arduino-ESP32 core 4.0.0 (ESP32), Arduino-Pico core 6.5.0 (Raspberry Pi Pico W, Pico 2 W) and ESP8266 Arduino core
 3.1.2 (NodeMCU, Wemos D1 mini). The protocol core
 passes its host tests, the ten checks of the conformance server and the reliability checks RC1-RC10 on the desktop,
-over WebSocket and MQTT. On ESP32, 0.2.0 ran against production in Espressif QEMU (Arduino-ESP32 core 3.3.12): it
+over WebSocket and MQTT, and the Lite build passes the same checks in the compact codec (except the journal check,
+which Lite does not have). Not run on a board or against `router.agentruntime.io` with 0.4.0. On ESP32, 0.2.0 ran against production in Espressif QEMU (Arduino-ESP32 core 3.3.12): it
 connected, a button event started a workflow, and the workflow's commands reached the board. Not yet run on physical
 hardware.
 
@@ -32,8 +38,8 @@ Documentation: [Devices overview](https://docs.agentruntime.io/devices/overview)
 1. Install the library: search for **AgentRuntimeEdge** in the Arduino Library Manager, which also installs its
    dependencies **ArduinoJson** 7 and **WebSockets** (Markus Sattler, 2.4 or newer). With arduino-cli:
    `arduino-cli lib install AgentRuntimeEdge`. In Wokwi, add `AgentRuntimeEdge` to `libraries.txt`. Without the Library
-   Manager, download `AgentRuntimeEdge-0.3.0.zip` from the
-   [GitHub release](https://github.com/agentruntime-io/edge-arduino/releases/tag/v0.3.0) and choose
+   Manager, download `AgentRuntimeEdge-0.4.0.zip` from the
+   [GitHub release](https://github.com/agentruntime-io/edge-arduino/releases/tag/v0.4.0) and choose
    **Sketch > Include Library > Add .ZIP Library**.
 2. In the AgentRuntime Console, open **Devices** and choose **Add endpoint**. Copy the firmware line it shows once,
    `#define EDGE_KEY "are_…"`.
@@ -144,6 +150,25 @@ Lite keeps its buffers in static RAM and allocates nothing after `begin()`. The 
 the heap at run time, so Lite leaves more free heap even where its static RAM is higher. Over the air, Lite's hello is
 94 bytes (733 in JSON), a command 25 and its ack 12 (154 and 92), and an idle connection costs about 138 KB a day
 (the device pings after two minutes of silence).
+
+## Upgrading from 0.3.x
+
+0.4.0 and the platform release that ships with it change who keeps the connection alive: the board now sends a ping
+after `heartbeat_s` seconds without a frame from the platform (120 by default, from `welcome`) and reconnects if
+nothing arrives within another 30 seconds. The platform no longer pings, so a board on 0.3.0 or older drops the
+connection after 90 idle seconds and reconnects; its commands and events still work, but update it. Sketches compile
+unchanged. What else changed in the full build:
+
+- `edge.setHeartbeat(seconds)` asks the platform for another interval (it clamps it, 30 to 240 seconds by default).
+- `edge.useProfile(...)` announces a profile published in the Console instead of the capability document, with the
+  header the Console generates (see "Lite build").
+- A command missing a field its schema marks required is refused `invalid_args` and not run.
+- A volatile command whose result does not fit is answered `result_truncated`; `result_too_large` is gone.
+- After the platform refuses the profile (`unknown_profile`, `profile_mismatch`, `profile_not_allowed`), the board
+  waits 150 to 300 seconds before it tries again.
+
+To keep using the default ESP32 partition, move the sketch to the Lite build if it does not need the journal, OTA,
+MQTT, provisioning or key rotation.
 
 ## Upgrading from 0.1.x
 
