@@ -32,9 +32,9 @@ void setup() {
   sensor = &edge.device("sensor1", "Garden thermometer");
   sensor->command("set_interval",
                   R"({"type":"object","properties":{"minutes":{"type":"integer","minimum":1,"maximum":1440}},"required":["minutes"]})",
-                  "undoable", [](JsonObject args, JsonObject result) {
-                    intervalMin = args["minutes"];
-                    result["interval_min"] = intervalMin;
+                  "undoable", [](const EdgeArgs& args, EdgeResult& result) {
+                    intervalMin = (uint32_t)args.getUint("minutes");
+                    result.set("interval_min", intervalMin);
                     return true;
                   });
   sensor->event("reading", R"({"type":"object","properties":{"celsius":{"type":"number"}}})");
@@ -45,13 +45,14 @@ void setup() {
 void loop() {
   edge.loop();
   if (edge.ready() && !reported) {
-    JsonDocument r;
-    r["celsius"] = readCelsius();
-    sensor->emit("reading", r);
-    JsonDocument s;
-    s["celsius"] = r["celsius"];
-    s["interval_min"] = intervalMin;
-    sensor->report(s);
+    float celsius = readCelsius();
+    EdgeFields<24> reading;
+    reading.set("celsius", celsius);
+    sensor->emit("reading", reading);
+    EdgeFields<48> state;
+    state.set("celsius", celsius);
+    state.set("interval_min", intervalMin);
+    sensor->report(state);
     reported = true;
   }
   // Sleep once the reading is out and every queued command is handled, or after 60 s awake whatever happened.

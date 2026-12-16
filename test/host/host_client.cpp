@@ -8,9 +8,7 @@
 // sends that hash instead of the pinned one, and --max-rx N says max_rx N in hello.
 // or, provisioning itself first (the key is kept in --key-file across runs, like NVS across boots):
 //   build/host_client --provision arp_pk_conformance_localtest --hardware-id AA:BB:CC:DD:EE:01 --key-file build/edge.key
-// After every welcome it reports its state and presses the button once; it applies a desired relay state; after the
-// first welcome it also sends a burst of 100 events (the outbox keeps them, dropping the oldest beyond 64 with a drop report, and sends them at 50 at once, then 10 per second, at most 8 unacked). It exits after a "revoked" close, or after
-// --seconds.
+// The device is demo_device.h (the same source on both builds). It exits after a "revoked" close, or after --seconds.
 // With --ota DIR it runs the over-the-air checks instead (conformance server -ota): it trusts the published test key
 // "a", keeps its "flash" and "NVS" in DIR, and on a restart builds a new client from DIR, like a board booting.
 #include <stdio.h>
@@ -19,6 +17,7 @@
 
 #include <chrono>
 #include <fstream>
+#include <map>
 #include <set>
 #include <sstream>
 #include <string>
@@ -31,8 +30,8 @@
 #include "HostWsTransport.h"
 #include "edge/EdgeClient.h"
 #include "edge/EdgeOta.h"
-#include "host_device.h"
-#include "profile_901.h"
+#include "demo_device.h"
+#include "json_values.h"
 
 // The published TEST key "a" of test/vectors/ota_vectors.json (the conformance server signs with it).
 static const char kTestSigningKey[] = "-----BEGIN PUBLIC KEY-----\n"
@@ -148,11 +147,11 @@ static int runReliability(const std::string& host, int port, const std::string& 
 
   auto& rel = edge.device("rel", "Reliability test device");
   rel.command("pulse", R"({"type":"object","properties":{"fault":{"type":"string"},"level":{}}})", "final",
-              [&](JsonObject, JsonObject result) {
+              [&](const EdgeArgs&, EdgeResult& result) {
                 st.add("began", currentId.c_str());
                 st.bump("pulse");  // the action: one persistent count per execution
                 st.add("did", currentId.c_str());
-                result["pulses"] = st.count("pulse");
+                result.set("pulses", st.count("pulse"));
                 return true;
               },
               "Counts one execution", [] {
@@ -160,24 +159,24 @@ static int runReliability(const std::string& host, int port, const std::string& 
                 o.delivery = "confirmed";
                 return o;
               }());
-  rel.command("count", R"({"type":"object"})", "read_only", [&](JsonObject, JsonObject result) {
-    result["pulse"] = st.count("pulse");
-    result["slow"] = st.count("slow");
-    result["level"] = st.count("level");
+  rel.command("count", R"({"type":"object"})", "read_only", [&](const EdgeArgs&, EdgeResult& result) {
+    result.set("pulse", st.count("pulse"));
+    result.set("slow", st.count("slow"));
+    result.set("level", st.count("level"));
     return true;
   });
   rel.command("slow", R"({"type":"object","properties":{"ms":{"type":"integer"}}})", "undoable",
-              [&](JsonObject args, JsonObject result) {
-                int ms = args["ms"] | 0;
+              [&](const EdgeArgs& args, EdgeResult& result) {
+                int ms = (int)args.getInt("ms");
                 std::this_thread::sleep_for(std::chrono::milliseconds(ms));
                 st.bump("slow");
-                result["slept_ms"] = ms;
+                result.set("slept_ms", ms);
                 return true;
               });
   rel.command("level", R"({"type":"object","properties":{"level":{"type":"integer"}}})", "undoable",
-              [&](JsonObject args, JsonObject result) {
+              [&](const EdgeArgs& args, EdgeResult& result) {
                 st.bump("level");
-                result["level"] = args["level"];
+                if (args.has("level")) result.set("level", args.value("level"));
                 return true;
               },
               nullptr, [] {
@@ -187,67 +186,72 @@ static int runReliability(const std::string& host, int port, const std::string& 
               }());
   rel.command("emit_test",
               R"({"type":"object","properties":{"event":{"type":"string"},"n":{"type":"integer"},"bytes":{"type":"integer"},"pump":{"type":"boolean"}},"required":["event"]})",
-              "undoable", [&](JsonObject args, JsonObject result) {
-                std::string ev = args["event"] | "";
-                int n = args["n"] | 1;
-                int bytes = args["bytes"] | 0;
-                bool pump = args["pump"] | false;
-                JsonObject outcomes = result["outcomes"].to<JsonObject>();
-                JsonArray firsts = result["ids_hint"].to<JsonArray>();
-                (void)firsts;
+              "undoable", [&](const EdgeArgs& args, EdgeResult& result) {
+                char ev[32];
+                args.getString("event").copy(ev, sizeof ev);
+                int n = (int)args.getInt("n", 1);
+                int bytes = (int)args.getInt("bytes");
+                bool pump = args.getBool("pump");
+                std::map<const char*, int> counts;
                 for (int i = 0; i < n; ++i) {
-                  JsonDocument p;
-                  p["i"] = i;
-                  if (bytes > 0) p["pad"] = std::string((size_t)bytes, 'x');
-                  EdgeEmit e = rel.emit(ev.c_str(), p.as<JsonVariantConst>());
-                  outcomes[e.name()] = (outcomes[e.name()] | 0) + 1;
+                  EdgeFields<4096> p;
+                  p.set("i", i);
+                  if (bytes > 0) p.set("pad", std::string((size_t)bytes, 'x').c_str());
+                  ++counts[rel.emit(ev, p).name()];  // name() is a literal: its pointer stays valid
                   if (pump) {
                     edge.loop();  // a handler may keep the network going; no other command runs meanwhile
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
                   }
                 }
+                EdgeFields<512> outcomes;
+                for (auto& kv : counts) outcomes.set(kv.first, kv.second);
+                result.set("outcomes", outcomes);
                 return true;
               });
-  rel.command("status", R"({"type":"object"})", "read_only", [&](JsonObject, JsonObject result) {
-    JsonDocument h;
-    deserializeJson(h, edge.storageHealthJson());
-    result["storage"] = h;
-    result["boot"] = edge.boot();
-    result["generation"] = edge.generation();
-    result["outbox_ram"] = (unsigned)edge.outboxRam();
-    result["outbox_persistent"] = (unsigned)edge.outboxPersistent();
-    result["budget_left"] = edge.budgetLeft();
-    result["journal_id"] = edge.journalId();
+  rel.command("status", R"({"type":"object"})", "read_only", [&](const EdgeArgs&, EdgeResult& result) {
+    static JsonDocument health;  // static: the values keep pointers to its names
+    health.clear();
+    JsonDocument storage;
+    deserializeJson(storage, edge.storageHealthJson());
+    health["storage"] = storage;
+    fillJson(result, health.as<JsonVariantConst>());
+    result.set("boot", edge.boot());
+    result.set("generation", edge.generation());
+    result.set("outbox_ram", (unsigned)edge.outboxRam());
+    result.set("outbox_persistent", (unsigned)edge.outboxPersistent());
+    result.set("budget_left", edge.budgetLeft());
+    result.set("journal_id", edge.journalId());
     return true;
   });
   rel.command("store_fault", R"({"type":"object","properties":{"fail":{"type":"boolean"}}})", "undoable",
-              [&](JsonObject args, JsonObject result) {
-                store.failWrites = args["fail"] | false;
-                result["fail"] = store.failWrites;
+              [&](const EdgeArgs& args, EdgeResult& result) {
+                store.failWrites = args.getBool("fail");
+                result.set("fail", store.failWrites);
                 return true;
               });
   rel.command("gen", R"({"type":"object","properties":{"tick_ms":{"type":"integer"},"door_ms":{"type":"integer"}}})",
-              "undoable", [&](JsonObject args, JsonObject result) {
-                tickMs = args["tick_ms"] | 0;
-                doorMs = args["door_ms"] | 0;
+              "undoable", [&](const EdgeArgs& args, EdgeResult& result) {
+                tickMs = (uint32_t)args.getUint("tick_ms");
+                doorMs = (uint32_t)args.getUint("door_ms");
                 lastTick = lastDoor = transport.millis();
-                result["tick_ms"] = tickMs;
-                result["door_ms"] = doorMs;
+                result.set("tick_ms", tickMs);
+                result.set("door_ms", doorMs);
                 return true;
               });
-  rel.command("restart", R"({"type":"object"})", "undoable", [&](JsonObject, JsonObject) {
+  rel.command("restart", R"({"type":"object"})", "undoable", [&](const EdgeArgs&, EdgeResult&) {
     exitCode = 3;
     return true;
   });
-  rel.command("factory_reset", R"({"type":"object"})", "final", [&](JsonObject, JsonObject) {
+  rel.command("factory_reset", R"({"type":"object"})", "final", [&](const EdgeArgs&, EdgeResult&) {
     exitCode = 4;  // the store is wiped after the ack has gone out
     return true;
   });
   rel.command("resolver", R"({"type":"object","properties":{"mode":{"type":"string"}}})", "undoable",
-              [&](JsonObject args, JsonObject result) {
-                st.d["resolver"] = args["mode"] | "off";
+              [&](const EdgeArgs& args, EdgeResult& result) {
+                char mode[16];
+                st.d["resolver"] = args.has("mode") ? args.getString("mode").copy(mode, sizeof mode) : "off";
                 st.save();
-                result["mode"] = st.d["resolver"];
+                result.set("mode", st.d["resolver"].as<const char*>());
                 return true;
               });
   EdgeEventOptions persist;
@@ -262,10 +266,10 @@ static int runReliability(const std::string& host, int port, const std::string& 
 
   // The resolver (RC1 variant): the test state says whether the action began and finished.
   if (std::string(st.d["resolver"] | "off") == "counter") {
-    edge.onInterrupted([&](const EdgeInterrupted& in) {
-      if (st.has("did", in.id)) return EdgeVerdict::done(R"({"resolved_by":"counter"})");
-      if (st.has("began", in.id)) return EdgeVerdict::failed("partial");
-      return EdgeVerdict::failed("not_started");
+    edge.onInterrupted([&](const EdgeInterrupted& in, EdgeResult& result) {
+      if (st.has("did", in.id)) return result.set("resolved_by", "counter"), EdgeVerdict::Done;
+      result.fail(st.has("began", in.id) ? "partial" : "not_started");
+      return EdgeVerdict::Failed;
     });
   }
   // Fault hook (12.1): points 3-7 of journal-tracked commands.
@@ -361,7 +365,6 @@ int main(int argc, char** argv) {
   const std::string& host = o.host;
   const std::string& key = o.key;
   int port = o.port, seconds = o.seconds;
-  bool burst = o.burst;
   if (!otaDir.empty()) return runOta(otaDir, host, port, key, seconds);
   if (o.reliability) return runReliability(host, port, key, mqtt, storeDir.empty() ? "build/rel-store" : storeDir, seconds);
 
@@ -370,106 +373,10 @@ int main(int argc, char** argv) {
   EdgeTransport& transport = mqtt ? static_cast<EdgeTransport&>(mqttTransport) : wsTransport;
   EdgeClient edge(transport);
   edge.setFirmwareVersion("host-demo-1.0");
-  edge.setLogger([](const char* line) { printf("[client] %s\n", line); });
-
-  bool relayOn = false;
-  auto& relay = edge.device("relay1", "Living room switch");
-  relay.command(
-      "set_relay", HostSchemas::kSetRelay,
-      "undoable",
-      [&](JsonObject args, JsonObject result) {
-        relayOn = args["on"].as<bool>();  // set, not toggle: safe to repeat
-        result["relay"] = relayOn;
-        printf("[client] set_relay on=%s\n", relayOn ? "true" : "false");
-        return true;
-      },
-      "Turn the relay on or off");
-  relay.event("button_pressed", HostSchemas::kButton);
-  relay.state(HostSchemas::kRelayState);
-  relay.onDesired([&](JsonObject desired, JsonObject) {
-    if (desired["relay"].is<bool>()) relayOn = desired["relay"].as<bool>();  // apply; the library then reports it
-    printf("[client] desired relay=%s\n", relayOn ? "true" : "false");
-    return true;
-  });
-  if (o.compactChecks) {
-    // Resource "types" of the codec checks (PORTING.md section 4), declared after relay1: echo, mixed, big.
-    auto& types = edge.device("types", "Codec check commands");
-    types.command("echo", HostSchemas::kEcho, "read_only", [](JsonObject args, JsonObject result) {
-      // A missing b (required by the schema) is refused invalid_args by the library before this runs.
-      for (JsonPair kv : args) result[kv.key()] = kv.value();
-      return true;
-    });
-    types.command("mixed", HostSchemas::kMixed, "read_only", [](JsonObject, JsonObject result) {
-      result["n"] = 1;
-      result["note"] = "mixed";
-      return true;
-    });
-    types.command("big", HostSchemas::kBig, "read_only", [](JsonObject args, JsonObject result) {
-      // `bytes` characters, larger than the frame cap. ArduinoJson keeps strings up to 65,535 bytes, so they go in
-      // pieces of 32 KB: "data", then "data_2", "data_3" (the result is never sent whole either way).
-      size_t left = (size_t)(args["bytes"] | 0);
-      for (int part = 1; left > 0; ++part) {
-        size_t n = left < 32768 ? left : 32768;
-        result[part == 1 ? std::string("data") : "data_" + std::to_string(part)] = std::string(n, 'x');
-        left -= n;
-      }
-      return true;
-    });
-  }
-  // --profile N: hello announces the profile instead of the capability document (the declarations stay, for
-  // dispatch by name). 901 is the server's test profile; any other number goes with the hash given (or zeros).
-  static EdgeProfileRef profile{0u, 1u, {0}};
-  if (o.profile) {
-    if (o.profile == 901) profile = Conformance901::kProfile;
-    profile.number = (uint32_t)o.profile;
-    if (o.profile == 902) parseHash8(Conformance901::kHash902, profile.hash);
-    if (!o.profileHash.empty() && !parseHash8(o.profileHash, profile.hash)) {
-      printf("[client] --profile-hash wants 16 hex characters\n");
-      return 2;
-    }
-    edge.useProfile(profile);
-  }
-  if (o.maxRx > 0) edge.setMaxRx((uint32_t)o.maxRx);
-
-  int presses = 0;
-  bool burstDone = !burst;
-  bool welcomed = false;
-  edge.onStatus([&](EdgeStatus s, const char* d) {
-    printf("[client] status %s %s\n", edgeStatusName(s), d);
-    if (s == EdgeStatus::Ready) welcomed = true;
-  });
   HostHttpClient http;
   HostFileKeyStore store(keyFile);
-  if (!provisionKey.empty()) {
-    edge.beginProvisioned(provisionKey.c_str(), hardwareId.c_str(), store, http, host.c_str(), (uint16_t)port);
-  } else {
-    edge.begin(key.c_str(), host.c_str(), (uint16_t)port);
-  }
-
-  auto start = std::chrono::steady_clock::now();
-  while (!edge.stopped()) {
-    edge.loop();
-    if (welcomed) {
-      welcomed = false;
-      JsonDocument st;
-      st["relay"] = relayOn;
-      relay.report(st.as<JsonVariantConst>());
-      JsonDocument p;
-      p["count"] = ++presses;
-      relay.emit("button_pressed", p.as<JsonVariantConst>());
-      if (!burstDone) {
-        burstDone = true;
-        int sent = 0;
-        for (int i = 0; i < 100; ++i) {
-          p["count"] = ++presses;
-          sent += relay.emit("button_pressed", p.as<JsonVariantConst>()).ok() ? 1 : 0;
-        }
-        printf("[client] burst: %d of 100 events kept in the outbox (%s)\n", sent, edge.lastError());
-      }
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    if (std::chrono::steady_clock::now() - start > std::chrono::seconds(seconds)) break;
-  }
-  printf("[client] stopped: %s\n", edge.stopped() ? edge.lastError() : "time limit");
-  return 0;
+  return runDemo(edge, o, [&] {
+    if (provisionKey.empty()) edge.begin(key.c_str(), host.c_str(), (uint16_t)port);
+    else edge.beginProvisioned(provisionKey.c_str(), hardwareId.c_str(), store, http, host.c_str(), (uint16_t)port);
+  });
 }

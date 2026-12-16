@@ -13,6 +13,9 @@
 //   relay.state(stateSchema);
 //   // in loop(): edge.loop();
 //
+// The Lite build (AgentRuntimeEdgeLite.h) has the same sketch API with fewer features and less flash: change only this
+// #include.
+//
 // Other boards: implement EdgeTransport (see PORTING.md) and use EdgeClient directly: EdgeClient edge(myTransport);
 #pragma once
 

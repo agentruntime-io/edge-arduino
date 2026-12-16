@@ -4,6 +4,7 @@
 // Full (JSON) build only: compiled when ArduinoJson is on the include path (EdgeConfig.h).
 #if EDGE_WITH_JSON
 #include "EdgeClient.h"
+#include "EdgeJsonValues.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -109,35 +110,16 @@ bool validClass(const std::string& c) { return c == "read_only" || c == "undoabl
 
 }  // namespace
 
-const char* edgeStatusName(EdgeStatus s) {
-  switch (s) {
-    case EdgeStatus::Connecting: return "connecting";
-    case EdgeStatus::Connected: return "connected";
-    case EdgeStatus::Ready: return "ready";
-    case EdgeStatus::Disconnected: return "disconnected";
-    case EdgeStatus::Unauthorized: return "unauthorized";
-    case EdgeStatus::Unavailable: return "unavailable";
-    case EdgeStatus::Revoked: return "revoked";
-    case EdgeStatus::InvalidCapabilities: return "invalid_capabilities";
-    case EdgeStatus::ServerError: return "server_error";
-    case EdgeStatus::Provisioning: return "provisioning";
-    case EdgeStatus::Provisioned: return "provisioned";
-    case EdgeStatus::ProvisioningRefused: return "provisioning_refused";
-    case EdgeStatus::EnrollmentPending: return "enrollment_pending";
-    case EdgeStatus::KeyRotated: return "key_rotated";
-  }
-  return "?";
-}
-
 // ---------------------------------------------------------------------------------------------------------------
 // EdgeResource
 
-EdgeResource::EdgeResource(EdgeClient* client, const char* key, const char* name)
-    : _client(client), _key(key ? key : ""), _name(name ? name : "") {}
+EdgeResource::EdgeResource(EdgeClient* client, uint8_t index, const char* key, const char* name)
+    : _client(client), _index(index), _key(key ? key : ""), _name(name ? name : "") {}
 
 EdgeResource& EdgeResource::command(const char* name, const char* inputSchema, const char* actionClass,
-                                    EdgeCommandHandler handler, const char* description,
+                                    EdgeHandler handler, const char* description,
                                     const EdgeCommandOptions& options) {
+  if (_client->_profile) return _client->_declError = "profile_and_device", *this;
   Command c;
   c.name = name ? name : "";
   c.schema = inputSchema ? inputSchema : "";
@@ -165,6 +147,7 @@ EdgeResource& EdgeResource::command(const char* name, const char* inputSchema, c
 
 EdgeResource& EdgeResource::event(const char* name, const char* payloadSchema, const char* description,
                                   const EdgeEventOptions& options) {
+  if (_client->_profile) return _client->_declError = "profile_and_device", *this;
   Event e;
   e.name = name ? name : "";
   e.schema = payloadSchema ? payloadSchema : "{\"type\":\"object\"}";
@@ -175,6 +158,7 @@ EdgeResource& EdgeResource::event(const char* name, const char* payloadSchema, c
 }
 
 EdgeResource& EdgeResource::state(const char* stateSchema) {
+  if (_client->_profile) return _client->_declError = "profile_and_device", *this;
   _stateSchema = stateSchema ? stateSchema : "";
   return *this;
 }
@@ -209,38 +193,40 @@ void EdgeResource::storeAnswer(const char* id, long long seq, const std::string&
   _answerNext = (_answerNext + 1) % kDedupWindow;
 }
 
-EdgeEmit EdgeResource::emit(const char* event, JsonVariantConst payload, const char* key) {
-  EdgeClient& c = *_client;
+EdgeEmit EdgeResource::emit(const char* event, const EdgeFieldsBase& payload, const char* key) {
   const Event* e = event ? findEvent(event) : nullptr;
-  if (!e) return c.setError("unknown_event"), EdgeEmit(EdgeEmit::NotAccepted);
+  if (!e) return _client->setError("unknown_event"), EdgeEmit(EdgeEmit::NotAccepted);
+  return emit(*e, payload, key);
+}
+
+EdgeEmit EdgeResource::emit(const Event& e, const EdgeFieldsBase& payload, const char* key) {
+  EdgeClient& c = *_client;
+  if (!c._boot) return c.setError("not_ready"), EdgeEmit(EdgeEmit::NotAccepted);  // before begin()
   // Before the first welcome of this boot nothing is known about acceptance: the record is kept, and the platform
   // refuses it later (event_ack refused) if the resource is not accepted.
   if (c._welcomes > 0 && !c.accepted(_key.c_str())) return c.setError("not_accepted"), EdgeEmit(EdgeEmit::NotAccepted);
+  JsonDocument d;
+  int rc = valuesToJson(payload, e.spec ? &e.spec->fields : nullptr, c._profile, false, d);
+  if (rc == -1) return c.setError("invalid_payload"), EdgeEmit(EdgeEmit::NotAccepted);
+  if (rc) return c.setError("rejected_size"), EdgeEmit(EdgeEmit::RejectedSize);
   std::string body;
-  if (payload.isNull()) {
-    body = "{}";
-  } else {
-    serializeJson(payload, body);
-  }
-  return c.addRecord(*this, EdgeClient::RecEvent, event, e->options, body, key);
+  serializeJson(d, body);
+  return c.addRecord(*this, EdgeClient::RecEvent, e.name.c_str(), e.options, body, key);
 }
 
-EdgeEmit EdgeResource::emitJson(const char* event, const char* payloadJson, const char* key) {
-  JsonDocument p;
-  if (payloadJson && payloadJson[0]) {
-    if (deserializeJson(p, payloadJson, DeserializationOption::NestingLimit(kJsonNestingLimit)))
-      return _client->setError("invalid_json"), EdgeEmit(EdgeEmit::NotAccepted);
-  }
-  return emit(event, p.as<JsonVariantConst>(), key);
-}
-
-EdgeResource& EdgeResource::onDesired(EdgeDesiredHandler handler) {
+EdgeResource& EdgeResource::onDesired(EdgeHandler handler) {
   _onDesired = handler;
   return *this;
 }
 
-bool EdgeResource::report(JsonVariantConst state) {
-  if (!state.is<JsonObjectConst>()) return _client->setError("state_not_object"), false;
+bool EdgeResource::report(const EdgeFieldsBase& state) {
+  JsonDocument d;
+  if (int rc = valuesToJson(state, stateSpec(), _client->_profile, false, d))
+    return _client->setError(rc == -1 ? "invalid_state" : "too_large"), false;
+  return reportJson(d.as<JsonVariantConst>());
+}
+
+bool EdgeResource::reportJson(JsonVariantConst state) {
   std::string s;
   serializeJson(state, s);
   if (s.size() + _key.size() + 96 > kMaxFrameBytes) return _client->setError("too_large"), false;
@@ -261,27 +247,6 @@ bool EdgeResource::report(JsonVariantConst state) {
   _statePending = true;
   _client->flushStates(false);
   return true;
-}
-
-bool EdgeResource::reportJson(const char* stateJson) {
-  JsonDocument d;
-  if (!stateJson || deserializeJson(d, stateJson, DeserializationOption::NestingLimit(kJsonNestingLimit)))
-    return _client->setError("invalid_json"), false;
-  return report(d.as<JsonVariantConst>());
-}
-
-const char* EdgeEmit::name() const {
-  switch (outcome) {
-    case Persisted: return "persisted";
-    case BufferedVolatile: return "buffered_volatile";
-    case RejectedCapacity: return "rejected_capacity";
-    case RejectedBudget: return "rejected_budget";
-    case RejectedSize: return "rejected_size";
-    case StorageFailed: return "storage_failed";
-    case RejectedRate: return "rejected_rate";
-    case NotAccepted: return "not_accepted";
-  }
-  return "?";
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -605,7 +570,8 @@ void EdgeClient::setKey(const char* key) {
 
 EdgeResource& EdgeClient::device(const char* key, const char* name) {
   if (EdgeResource* r = find(key)) return *r;
-  EdgeResource* r = new EdgeResource(this, key, name);
+  if (_profile) _declError = "unknown_resource";
+  EdgeResource* r = new EdgeResource(this, (uint8_t)_resources.size(), key, name);
   _resources.push_back(r);
   return *r;
 }
@@ -615,6 +581,68 @@ EdgeResource* EdgeClient::find(const char* key) {
   for (EdgeResource* r : _resources)
     if (r->_key == key) return r;
   return nullptr;
+}
+
+void EdgeClient::useProfile(const EdgeProfileRef& p) {
+  if (!_resources.empty()) {
+    _declError = "profile_and_device";
+    return;
+  }
+  for (uint8_t i = 0; i < p.resourceCount; ++i) {
+    const EdgeResourceSpec& spec = p.resources[i];
+    EdgeResource& r = device(spec.key);
+    r._index = spec.index;
+    r._spec = &spec;
+    for (uint8_t k = 0; k < spec.commandCount; ++k) {
+      EdgeResource::Command c;
+      c.spec = &spec.commands[k];
+      c.name = c.spec->name;
+      for (uint8_t f = 0; f < c.spec->args.count; ++f)
+        if (c.spec->args.fields[f].flags & kEdgeFieldRequired) c.required.push_back(c.spec->args.fields[f].name);
+      r._commands.push_back(c);
+    }
+    for (uint8_t k = 0; k < spec.eventCount; ++k) {
+      EdgeResource::Event e;
+      e.spec = &spec.events[k];
+      e.name = e.spec->name;
+      r._events.push_back(e);
+    }
+  }
+  _profile = &p;
+  if (!enableProfileValues(p)) _declError = "profile_header_outdated";
+}
+
+EdgeResource* EdgeClient::byIndex(uint8_t resource) const {
+  for (EdgeResource* r : _resources)
+    if (r->_index == resource) return r;
+  return nullptr;
+}
+
+bool EdgeClient::onCommand(uint8_t resource, uint8_t command, EdgeHandler handler) {
+  if (EdgeResource* r = _profile ? byIndex(resource) : nullptr)
+    for (EdgeResource::Command& c : r->_commands)
+      if (c.spec->id == command) return c.handler = handler, true;
+  _declError = "unknown_command";
+  return false;
+}
+
+bool EdgeClient::onDesired(uint8_t resource, EdgeHandler handler) {
+  EdgeResource* r = byIndex(resource);
+  if (!r) return _declError = "unknown_resource", false;
+  r->_onDesired = handler;
+  return true;
+}
+
+EdgeEmit EdgeClient::emit(uint8_t resource, uint8_t event, const EdgeFieldsBase& payload, const char* key) {
+  if (EdgeResource* r = byIndex(resource))
+    for (size_t i = 0; i < r->_events.size(); ++i)
+      if ((r->_events[i].spec ? r->_events[i].spec->id : i + 1) == event) return r->emit(r->_events[i], payload, key);
+  return setError("unknown_event"), EdgeEmit(EdgeEmit::NotAccepted);
+}
+
+bool EdgeClient::report(uint8_t resource, const EdgeFieldsBase& state) {
+  EdgeResource* r = byIndex(resource);
+  return r ? r->report(state) : (setError("unknown_resource"), false);
 }
 
 static const char* historyName(EdgeStateHistory h) {
@@ -690,6 +718,9 @@ static const char* presetRetry(const std::string& p) {
 }
 
 std::string EdgeClient::validate() const {
+  if (_declError) return _declError;
+  // A profile was checked when it was published; nothing of it goes over the air but its number and hash.
+  if (_profile) return "";
   if (_resources.size() > kMaxResources) return "at most 32 resources";
   for (size_t i = 0; i < _resources.size(); ++i) {
     const EdgeResource* r = _resources[i];
@@ -759,6 +790,16 @@ bool EdgeClient::accepted(const char* resourceKey, const char* command) const {
   if (!command) return true;
   for (JsonVariantConst c : v.as<JsonArrayConst>())
     if (c.as<const char*>() && !strcmp(c.as<const char*>(), command)) return true;
+  return false;
+}
+
+bool EdgeClient::accepted(int resource, int command) const {
+  const EdgeResource* r = byIndex((uint8_t)resource);
+  if (!r) return false;
+  if (!command) return accepted(r->_key.c_str());
+  for (size_t i = 0; i < r->_commands.size(); ++i)
+    if ((r->_commands[i].spec ? r->_commands[i].spec->id : i + 1) == (size_t)command)
+      return accepted(r->_key.c_str(), r->_commands[i].name.c_str());
   return false;
 }
 
@@ -903,11 +944,16 @@ void EdgeClient::applyDesired() {
     if (deserializeJson(desired, r->_desired, DeserializationOption::NestingLimit(kJsonNestingLimit)) ||
         !desired.is<JsonObject>())
       continue;
-    JsonDocument stateDoc;
-    JsonObject state = stateDoc.to<JsonObject>();
-    bool ok = r->_onDesired(desired.as<JsonObject>(), state);
-    if (state.size() > 0) {
-      r->report(stateDoc.as<JsonVariantConst>());
+    if (!valuesFit(desired, r->stateSpec(), _profile)) {
+      log("desired state for %s does not match the profile; ignored", r->_key.c_str());
+      continue;
+    }
+    EdgeResult state;
+    edgecodec::ByteStore bytes;
+    bool ok = r->_onDesired(EdgeArgs(edgecodec::Map(desired, r->stateSpec(), _profile, &bytes)), state) &&
+              !state.failure();
+    if (!state.empty()) {
+      r->report(state);
     } else if (ok) {
       // Apply-then-report: the last reported state with the desired keys set.
       JsonDocument merged;
@@ -916,7 +962,7 @@ void EdgeClient::applyDesired() {
           !merged.is<JsonObject>())
         merged.to<JsonObject>();
       for (JsonPairConst kv : desired.as<JsonObjectConst>()) merged[kv.key()] = kv.value();
-      r->report(merged.as<JsonVariantConst>());
+      r->reportJson(merged.as<JsonVariantConst>());
     }
     if (!ok) log("desired state for %s was not applied", r->_key.c_str());
   }
@@ -1119,7 +1165,7 @@ void EdgeClient::handleText(const char* data, size_t len) {
       // so the next attempt waits 150-300 s; the client does not stop for good.
       _profileRefused = true;
       _lastError = code;
-      status(EdgeStatus::InvalidCapabilities, code);
+      status(EdgeStatus::ProfileRefused, code);
       return;
     }
     status(EdgeStatus::ServerError, code ? code : "");
@@ -1246,7 +1292,7 @@ bool EdgeClient::finishSleep(uint32_t seconds) {
   _phase = Phase::Waiting;
   _phaseAt = _t.millis();
   _waitMs = seconds * 1000u;
-  status(EdgeStatus::Disconnected, "sleep");
+  status(EdgeStatus::Asleep);
   return true;
 }
 
@@ -1396,9 +1442,9 @@ void EdgeClient::handleCommand(const Queued& q) {
   a["v"] = kProtocolVersion;
   a["type"] = "ack";
   a["id"] = id;
-  if (!r || !c || (!d["args"].isNull() && !d["args"].is<JsonObjectConst>())) {
+  if (!r || !c || !c->handler || (!d["args"].isNull() && !d["args"].is<JsonObjectConst>())) {
     a["status"] = "failed";
-    a["error"] = !r ? "unknown_resource" : !c ? "unknown_command" : "invalid_args";
+    a["error"] = !r ? "unknown_resource" : !c || !c->handler ? "unknown_command" : "invalid_args";
     std::string f;
     serializeJson(a, f);
     sendAnswer(f);
@@ -1411,32 +1457,33 @@ void EdgeClient::handleCommand(const Queued& q) {
       return;
     }
   }
+  // The arguments as typed values. With a profile, a value that does not fit its field is refused like a missing one.
+  JsonVariantConst args = d["args"];
+  if (!valuesFit(args, c->spec ? &c->spec->args : nullptr, _profile)) {
+    sendRefusal(id, "invalid_args", "an argument does not fit its field");
+    return;
+  }
   if (journal) {
-    runJournaled(d, r, c, id, seq, k);
+    runJournaled(d, c, args, id, seq, k);
     return;
   }
   // 7. A volatile command runs now.
   if (latest && seq > 0 && seq > _latest[k]) _latest[k] = seq;
   _admitting = false;
-  JsonDocument argsDoc;
-  if (d["args"].isNull())
-    argsDoc.to<JsonObject>();
-  else
-    argsDoc.set(d["args"]);
-  JsonDocument resDoc;
-  JsonObject result = resDoc.to<JsonObject>();
-  _runningId = id;
-  _running = true;
-  bool ok = c->handler(argsDoc.as<JsonObject>(), result);
-  _running = false;
-  _runningId.clear();
-  if (ok) {
-    a["status"] = "done";
-    a["result"].set(resDoc.as<JsonVariantConst>());
-  } else {
+  JsonDocument result;
+  bool truncated = false;
+  std::string error;
+  if (!runHandler(*c, args, id, result, truncated, error)) {
     a["status"] = "failed";
-    const char* e = result["error"].as<const char*>();
-    a["error"] = e ? e : "failed";
+    a["error"] = error;
+  } else {
+    a["status"] = "done";
+    if (truncated) {
+      a["result"] = nullptr;
+      a["result_truncated"] = true;
+    } else {
+      a["result"].set(result.as<JsonVariantConst>());
+    }
   }
   std::string frame;
   serializeJson(a, frame);
@@ -1452,6 +1499,27 @@ void EdgeClient::handleCommand(const Queued& q) {
   sendAnswer(frame);
 }
 
+bool EdgeClient::runHandler(const EdgeResource::Command& c, JsonVariantConst args, const char* id, JsonDocument& res,
+                            bool& truncated, std::string& error) {
+  EdgeResult result;
+  _runningId = id;
+  _running = true;
+  edgecodec::ByteStore bytes;
+  bool ok = c.handler(EdgeArgs(edgecodec::Map(args, c.spec ? &c.spec->args : nullptr, _profile, &bytes)), result) &&
+            !result.failure();
+  _running = false;
+  _runningId.clear();
+  if (ok) {
+    int rc = valuesToJson(result, c.spec ? &c.spec->result : nullptr, _profile, true, res);
+    truncated = rc == -2;
+    if (rc != -1) return true;
+    error = "invalid_result";  // a value that does not fit its field
+    return false;
+  }
+  error = result.failure() ? result.failure() : "failed";
+  return false;
+}
+
 static void sendStage(EdgeClient* c, const char* id, const char* stage, bool (EdgeClient::*sendFn)(JsonDocument&)) {
   JsonDocument s;
   s["v"] = EdgeProtocol::kProtocolVersion;
@@ -1463,9 +1531,8 @@ static void sendStage(EdgeClient* c, const char* id, const char* stage, bool (Ed
 
 // Steps 6 and 7 for a journal-tracked command: reserve a slot and two writes, commit the intent, run, commit the
 // outcome, ack (section 4.2, 4.3).
-bool EdgeClient::runJournaled(JsonDocument& d, EdgeResource* r, const EdgeResource::Command* c, const char* id,
+bool EdgeClient::runJournaled(JsonDocument& d, const EdgeResource::Command* c, JsonVariantConst args, const char* id,
                               long long seq, const std::string& k) {
-  (void)r;
   if (!_journalOn || !storeHealthy()) {
     sendRefusal(id, "storage_failed", _journalOn ? "the store failed a write; try again later" : "no persistent journal");
     return false;
@@ -1506,19 +1573,11 @@ bool EdgeClient::runJournaled(JsonDocument& d, EdgeResource* r, const EdgeResour
   _admitting = false;
   testFault(4, d);  // boundary 4: intent committed
   if (_phase == Phase::Ready) sendStage(this, id, "executing", &EdgeClient::send);
-  JsonDocument argsDoc;
-  if (d["args"].isNull())
-    argsDoc.to<JsonObject>();
-  else
-    argsDoc.set(d["args"]);
-  JsonDocument resDoc;
-  JsonObject result = resDoc.to<JsonObject>();
   testFault(5, d);  // boundary 5: the action starts
-  _runningId = id;
-  _running = true;
-  bool ok = c->handler(argsDoc.as<JsonObject>(), result);
-  _running = false;
-  _runningId.clear();
+  JsonDocument result;
+  bool truncated = false;
+  std::string error;
+  bool ok = runHandler(*c, args, id, result, truncated, error);
   testFault(6, d);  // boundary 6: the action completed
   JEntry& je = _journal[slot];
   JsonDocument a;
@@ -1528,23 +1587,22 @@ bool EdgeClient::runJournaled(JsonDocument& d, EdgeResource* r, const EdgeResour
   std::string res;
   if (ok) {
     a["status"] = "done";
-    serializeJson(resDoc, res);
-    a["result"] = serialized(res);
     je.st = 'd';
-  } else {
-    a["status"] = "failed";
-    const char* err = result["error"].as<const char*>();
-    a["error"] = err ? err : "failed";
-    je.st = 'f';
-    je.e = err ? err : "failed";
-    if (je.e.size() > 64) je.e.resize(64);
-  }
-  if (ok) {
-    if (res.size() > kJournalResultBytes) {
+    if (truncated) {
+      a["result"] = nullptr;
+      a["result_truncated"] = true;
       je.rt = true;
     } else {
-      je.r = res;
+      serializeJson(result, res);
+      a["result"] = serialized(res);
+      if (res.size() > kJournalResultBytes) je.rt = true;
+      else je.r = res;
     }
+  } else {
+    a["status"] = "failed";
+    a["error"] = error;
+    je.st = 'f';
+    je.e = error;
   }
   if (journalEntryJson(je).size() > kJournalEntryBytes && !je.r.empty()) {
     je.r.clear();

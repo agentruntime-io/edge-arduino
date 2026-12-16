@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "FakeTransport.h"
+#include "json_values.h"
 #include "edge/EdgeClient.h"
 
 static int g_failed = 0, g_checks = 0;
@@ -86,15 +87,16 @@ struct Rig {
     c.begin("are_ep_test_secret");
     if (!declare) return;
     relay = &c.device("relay1", "Living room switch");
-    relay->command("set_relay", kRelaySchema, "undoable", [this](JsonObject args, JsonObject result) {
+    relay->command("set_relay", kRelaySchema, "undoable", [this](const EdgeArgs& args, EdgeResult& result) {
       ++runs;
       t.now += handlerCost;
-      if (!args["on"].is<bool>()) {
-        result["error"] = "on must be a boolean";
+      bool on = args.getBool("on");
+      if (on != args.getBool("on", true)) {  // the default came back: not a boolean
+        result.fail("on must be a boolean");
         return false;
       }
-      relayOn = args["on"].as<bool>();
-      result["relay"] = relayOn;
+      relayOn = on;
+      result.set("relay", relayOn);
       return true;
     });
     relay->event("button_pressed");
@@ -194,7 +196,7 @@ TEST(invalid_declarations_do_not_connect) {
     const char* what;
     std::function<void(EdgeClient&)> declare;
   };
-  auto ok = [](JsonObject, JsonObject) { return true; };
+  auto ok = [](const EdgeArgs&, EdgeResult&) { return true; };
   std::vector<Case> cases = {
       {"bad resource key", [&](EdgeClient& c) { c.device("Relay1"); }},
       {"bad command name", [&](EdgeClient& c) { c.device("r").command("Set-Relay", "{}", "final", ok); }},
@@ -295,7 +297,7 @@ TEST(welcome_heartbeat_sets_the_ping_interval) {
   CHECK(h["max_rx"].as<int>() > 0);
   r.t.recv(R"({"v":2,"type":"welcome","epoch":1,"generation":1,"endpoint_id":"ep_test","accepted":{"relay1":["set_relay"]},"heartbeat_s":45})");
   r.c.loop();
-  CHECK_EQ((long long)r.c.heartbeatMs(), 45000LL);
+  CHECK_EQ((int)r.c.heartbeatS(), 45);
   size_t sent = r.t.sent.size();
   r.advance(44000, 1000);
   CHECK_EQ(r.t.sent.size(), sent);
@@ -303,10 +305,16 @@ TEST(welcome_heartbeat_sets_the_ping_interval) {
   CHECK_EQ(r.t.last(), std::string(R"({"v":2,"type":"ping"})"));
 }
 
+static const EdgeFieldSpec kArgsOn[] = {{1, EdgeT_Bool, kEdgeFieldRequired, 0, "on"}};
+static const EdgeFieldSpec kRelayField[] = {{1, EdgeT_Bool, 0, 0, "relay"}};
+static const EdgeCommandSpec kProfileCommands[] = {{1, "set_relay", {kArgsOn, 1, 1}, {kRelayField, 1, 1}}};
+static const EdgeResourceSpec kProfileResources[] = {{0, "relay1", kProfileCommands, 1, nullptr, 0, {kRelayField, 1, 1}}};
+
 TEST(profile_replaces_capabilities_in_hello) {
-  static const EdgeProfileRef prof{1042u, 3u, {0x92, 0x4d, 0x33, 0x60, 0x1f, 0xda, 0x95, 0x5e}};
-  Rig r;
+  static const EdgeProfileRef prof{1042u, 3u, {0x92, 0x4d, 0x33, 0x60, 0x1f, 0xda, 0x95, 0x5e}, kProfileResources, 1};
+  Rig r(false);
   r.c.useProfile(prof);
+  CHECK(r.c.onCommand(0, 1, [](const EdgeArgs& a, EdgeResult& res) { return res.set(1, a.getBool(1)); }));
   r.c.loop();
   r.t.open();
   r.c.loop();
@@ -326,14 +334,14 @@ TEST(profile_replaces_capabilities_in_hello) {
 TEST(refused_profile_waits_150_to_300_s_and_keeps_trying) {
   static const EdgeProfileRef prof{901u, 1u, {0, 0, 0, 0, 0, 0, 0, 0}};
   for (const char* code : {"unknown_profile", "profile_mismatch", "profile_not_allowed"}) {
-    Rig r;
+    Rig r(false);
     r.c.useProfile(prof);
     r.c.loop();
     r.t.open();
     r.c.loop();  // hello
     r.t.recv(std::string(R"({"v":2,"type":"error","code":")") + code + R"(","message":"no"})");
     r.t.drop();  // the server closes after the refusal
-    CHECK(std::find(r.statuses.begin(), r.statuses.end(), std::string("invalid_capabilities:") + code) != r.statuses.end());
+    CHECK(std::find(r.statuses.begin(), r.statuses.end(), std::string("profile_refused:") + code) != r.statuses.end());
     CHECK(!r.c.stopped());
     int calls = r.t.connectCalls;
     r.advance(149000, 1000);
@@ -433,10 +441,10 @@ TEST(missing_required_arg_is_refused_and_not_run) {
 
 TEST(oversized_result_is_truncated_not_failed) {
   Rig r;
-  r.relay->command("big", R"({"type":"object"})", "read_only", [](JsonObject, JsonObject result) {
-    const size_t half = EdgeProtocol::kMaxFrameBytes / 2 + 500;  // one JSON string holds at most 65535 characters
-    result["a"] = std::string(half, 'x');
-    result["b"] = std::string(half, 'x');
+  r.relay->command("big", R"({"type":"object"})", "read_only", [](const EdgeArgs&, EdgeResult& result) {
+    const size_t half = EdgeProtocol::kMaxFrameBytes / 2 + 500;  // one value holds at most 65535 bytes
+    result.set("a", std::string(half, 'x').c_str());
+    result.set("b", std::string(half, 'x').c_str());
     return true;
   });
   r.up(R"({"relay1":["big","set_relay"]})");
@@ -527,13 +535,14 @@ TEST(event_frame_carries_key_and_payload) {
   Rig r;
   r.up();
   r.t.sent.clear();
-  JsonDocument p;
-  p["count"] = 42;
-  CHECK(r.relay->emit("button_pressed", p.as<JsonVariantConst>(), "press-42").ok());
+  EdgeFields<32> p;
+  p.set("count", 42);
+  CHECK(r.relay->emit("button_pressed", p, "press-42").ok());
   r.c.loop();  // records go out from loop()
   CHECK_EQ(r.t.last(),
            std::string(R"({"v":2,"type":"event","id":"1.1.1","resource":"relay1","event":"button_pressed","key":"press-42","payload":{"count":42},"age_ms":0,"replay":false})"));
-  CHECK(r.relay->emitJson("button_pressed", R"({"count":43})", "press-43").ok());
+  p.set("count", 43);
+  CHECK(r.relay->emit("button_pressed", p, "press-43").ok());
   r.c.loop();
   CHECK(r.t.last().find(R"("id":"1.1.2","resource":"relay1","event":"button_pressed","key":"press-43","payload":{"count":43})") != std::string::npos);
 }
@@ -560,9 +569,9 @@ TEST(event_ids_are_unique_and_keys_optional) {
 
 TEST(state_sent_after_welcome_and_after_reconnect) {
   Rig r;
-  JsonDocument s;
-  s["relay"] = false;
-  CHECK(r.relay->report(s.as<JsonVariantConst>()));  // before connecting: kept
+  EdgeFields<32> s;
+  s.set("relay", false);
+  CHECK(r.relay->report(s));  // before connecting: kept
   r.up();
   CHECK_EQ(r.count("state"), (size_t)1);
   JsonDocument st = parse(r.t.last());
@@ -578,16 +587,15 @@ TEST(state_sent_after_welcome_and_after_reconnect) {
   r.t.recv(R"({"v":2,"type":"welcome","epoch":1,"generation":1,"endpoint_id":"ep_test","accepted":{"relay1":["set_relay"]}})");
   r.c.loop();
   CHECK_EQ(r.count("state"), (size_t)1);
-  CHECK(!r.relay->reportJson("[1,2]"));  // state is an object
 }
 
 TEST(state_at_most_once_a_second_latest_wins) {
   Rig r;
   r.up();
   r.t.sent.clear();
-  r.relay->reportJson(R"({"relay":true})");
-  r.relay->reportJson(R"({"relay":false})");
-  r.relay->reportJson(R"({"relay":true})");
+  r.relay->report(JsonFields(R"({"relay":true})"));
+  r.relay->report(JsonFields(R"({"relay":false})"));
+  r.relay->report(JsonFields(R"({"relay":true})"));
   CHECK_EQ(r.count("state"), (size_t)1);
   r.advance(900);
   CHECK_EQ(r.count("state"), (size_t)1);
@@ -741,23 +749,23 @@ TEST(event_burst_50_then_10_per_second_with_a_window_of_8) {
 
 TEST(frames_over_the_cap_are_refused) {
   // The cap is 64 KB, or EDGE_MAX_FRAME_BYTES (16 KB on RP2040, 8 KB on ESP8266); the host tests run with all three.
-  const size_t half = EdgeProtocol::kMaxFrameBytes / 2 + 500;  // one JSON string holds at most 65535 characters
+  const size_t half = EdgeProtocol::kMaxFrameBytes / 2 + 500;  // one value holds at most 65535 bytes
   Rig r;
   r.up();
   r.t.sent.clear();
   std::string big(half, 'x');
-  JsonDocument p;
-  p["a"] = big;
-  p["b"] = big;
-  CHECK(r.relay->emit("button_pressed", p.as<JsonVariantConst>(), "big") == EdgeEmit::RejectedSize);
+  static EdgeFields<80 * 1024> p;
+  p.set("a", big.c_str());
+  p.set("b", big.c_str());
+  CHECK(r.relay->emit("button_pressed", p, "big") == EdgeEmit::RejectedSize);
   CHECK_EQ(std::string(r.c.lastError()), std::string("rejected_size"));
-  CHECK(!r.relay->report(p.as<JsonVariantConst>()));
+  CHECK(!r.relay->report(p));
   r.c.loop();
   CHECK(r.t.sent.empty());
   // A large record fits while connected (RAM outbox bytes permitting); offline only 1 KB.
-  JsonDocument small;
-  small["a"] = std::string(std::min<size_t>(8 * 1024, EdgeProtocol::kMaxFrameBytes / 2), 'x');
-  CHECK(r.relay->emit("button_pressed", small.as<JsonVariantConst>(), "fits") == EdgeEmit::BufferedVolatile);
+  EdgeFields<9 * 1024> small;
+  small.set("a", std::string(std::min<size_t>(8 * 1024, EdgeProtocol::kMaxFrameBytes / 2), 'x').c_str());
+  CHECK(r.relay->emit("button_pressed", small, "fits") == EdgeEmit::BufferedVolatile);
   r.c.loop();
   CHECK_EQ(r.count("event"), (size_t)1);
   r.t.sent.clear();
@@ -774,7 +782,7 @@ TEST(hello_over_the_frame_cap_does_not_connect) {
   FakeTransport t;
   EdgeClient c(t);
   c.begin("are_x");
-  auto ok = [](JsonObject, JsonObject) { return true; };
+  auto ok = [](const EdgeArgs&, EdgeResult&) { return true; };
   // Schemas of about 12 KB each (under the 16 KB schema limit) until the hello is over the cap.
   std::string desc(12 * 1024, 'd');
   std::string schema = R"({"type":"object","description":")" + desc + "\"}";
@@ -833,12 +841,10 @@ static void reconnectWith(Rig& r, const char* welcomeExtra) {
 TEST(desired_is_applied_then_reported) {
   Rig r;
   std::vector<std::string> seen;
-  r.relay->onDesired([&](JsonObject desired, JsonObject state) {
-    std::string s;
-    serializeJson(desired, s);
-    seen.push_back(s);
-    r.relayOn = desired["relay"].as<bool>();
-    state["relay"] = r.relayOn;  // the device's own reading
+  r.relay->onDesired([&](const EdgeArgs& desired, EdgeResult& state) {
+    seen.push_back(jsonOf(desired));
+    r.relayOn = desired.getBool("relay");
+    state.set("relay", r.relayOn);  // the device's own reading
     return true;
   });
   r.up();
@@ -857,12 +863,12 @@ TEST(desired_is_applied_then_reported) {
 TEST(desired_merges_into_last_state_when_handler_fills_nothing) {
   Rig r;
   int calls = 0;
-  r.relay->onDesired([&](JsonObject desired, JsonObject) {
+  r.relay->onDesired([&](const EdgeArgs& desired, EdgeResult&) {
     ++calls;
-    r.relayOn = desired["relay"].as<bool>();
+    r.relayOn = desired.getBool("relay");
     return true;
   });
-  r.relay->reportJson(R"({"relay":false,"uptime":5})");
+  r.relay->report(JsonFields(R"({"relay":false,"uptime":5})"));
   r.up();
   r.advance(1100);
   r.t.sent.clear();
@@ -874,8 +880,8 @@ TEST(desired_merges_into_last_state_when_handler_fills_nothing) {
 
 TEST(desired_not_applied_reports_the_real_state) {
   Rig r;
-  r.relay->onDesired([&](JsonObject, JsonObject state) {
-    state["relay"] = false;  // stuck relay
+  r.relay->onDesired([&](const EdgeArgs&, EdgeResult& state) {
+    state.set("relay", false);  // stuck relay
     return false;
   });
   r.up();
@@ -885,7 +891,7 @@ TEST(desired_not_applied_reports_the_real_state) {
   CHECK(parse(r.t.last())["state"] == parse(R"({"relay":false})"));
 
   Rig q;
-  q.relay->onDesired([&](JsonObject, JsonObject) { return false; });
+  q.relay->onDesired([&](const EdgeArgs&, EdgeResult&) { return false; });
   q.up();
   q.t.sent.clear();
   q.t.recv(R"({"v":2,"type":"desired","resource":"relay1","state":{"relay":true}})");
@@ -896,10 +902,8 @@ TEST(desired_not_applied_reports_the_real_state) {
 TEST(desired_latest_wins_and_bad_frames_are_ignored) {
   Rig r;
   std::vector<std::string> seen;
-  r.relay->onDesired([&](JsonObject desired, JsonObject) {
-    std::string s;
-    serializeJson(desired, s);
-    seen.push_back(s);
+  r.relay->onDesired([&](const EdgeArgs& desired, EdgeResult&) {
+    seen.push_back(jsonOf(desired));
     return true;
   });
   r.up();
@@ -925,7 +929,7 @@ TEST(desired_latest_wins_and_bad_frames_are_ignored) {
 TEST(desired_after_reconnect_is_applied_again) {
   Rig r;
   int calls = 0;
-  r.relay->onDesired([&](JsonObject, JsonObject) { return ++calls, true; });
+  r.relay->onDesired([&](const EdgeArgs&, EdgeResult&) { return ++calls, true; });
   r.up();
   r.t.recv(R"({"v":2,"type":"desired","resource":"relay1","state":{"relay":true}})");
   r.c.loop();
@@ -1493,8 +1497,8 @@ TEST(welcome_queued_and_idle) {
   r.command("c2", R"({"on":false})");
   CHECK(r.c.idle());
   // A report waiting for its interval keeps the board awake until it is sent.
-  JsonDocument s;
-  s["relay"] = false;
+  EdgeFields<32> s;
+  s.set("relay", false);
   r.relay->report(s);
   r.c.loop();
   r.relay->report(s);  // second report within 1 s: pending
@@ -1523,7 +1527,7 @@ TEST(sleep_sends_the_frame_closes_and_comes_back_after_the_sleep) {
   CHECK_EQ(f["v"].as<int>(), 2);
   CHECK_EQ(r.t.closeCalls, closes + 1);
   CHECK(!r.c.ready());
-  CHECK(r.statuses.back() == "disconnected:sleep");
+  CHECK(r.statuses.back() == "asleep:");
   CHECK(!r.c.sleep(60));  // not ready any more
   r.advance(299000, 1000);
   CHECK_EQ(r.t.connectCalls, connects);  // still asleep

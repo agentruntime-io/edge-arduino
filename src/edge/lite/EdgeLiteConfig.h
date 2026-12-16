@@ -56,7 +56,3 @@
 #ifndef EDGE_LITE_STATE_BYTES
 #define EDGE_LITE_STATE_BYTES 48
 #endif
-// Heartbeat asked for in hello (seconds; 0 = the router's default, 120).
-#ifndef EDGE_LITE_HEARTBEAT_S
-#define EDGE_LITE_HEARTBEAT_S 0
-#endif

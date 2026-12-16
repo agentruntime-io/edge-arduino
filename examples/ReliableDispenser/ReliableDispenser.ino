@@ -47,12 +47,12 @@ void setup() {
   confirmed.delivery = "confirmed";  // the default for class final; written out to show it
   confirmed.maxTriggerAgeS = 120;    // refused when the workflow's trigger event is older than 2 minutes
   dispenser->command("dispense", R"({"type":"object","additionalProperties":false})", "final",
-                     [](JsonObject, JsonObject result) {
+                     [](const EdgeArgs&, EdgeResult& result) {
                        if (!dispenseOne()) {
-                         result["error"] = "jammed";
+                         result.fail("jammed");
                          return false;
                        }
-                       result["items_total"] = itemsDispensed;
+                       result.set("items_total", itemsDispensed);
                        return true;
                      },
                      "Dispense one item", confirmed);
@@ -61,9 +61,9 @@ void setup() {
   dispenser->command("set_speed",
                      R"({"type":"object","properties":{"rpm":{"type":"integer","minimum":0,"maximum":3000}},"required":["rpm"]})",
                      "undoable",
-                     [](JsonObject args, JsonObject result) {
-                       rpm = args["rpm"];
-                       result["rpm"] = rpm;
+                     [](const EdgeArgs& args, EdgeResult& result) {
+                       rpm = (int)args.getInt("rpm");
+                       result.set("rpm", rpm);
                        return true;
                      },
                      "Set the motor speed", latest);
@@ -77,10 +77,13 @@ void setup() {
   // After a reboot in the middle of a dispense the journal holds an interrupted entry. Compare the sensor count with
   // what the command saw: here a count that moved means the item went out.
   static uint32_t countAtBoot = itemsDispensed;
-  edge.onInterrupted([](const EdgeInterrupted& in) {
-    if (strcmp(in.command, "dispense") != 0) return EdgeVerdict::unknown();
-    if (itemsDispensed > countAtBoot) return EdgeVerdict::done(R"({"resolved_by":"hall_sensor"})");
-    return EdgeVerdict::unknown();  // cannot tell: the platform keeps it "interrupted" for a person to check
+  edge.onInterrupted([](const EdgeInterrupted& in, EdgeResult& result) {
+    if (strcmp(in.command, "dispense") != 0) return EdgeVerdict::Unknown;
+    if (itemsDispensed > countAtBoot) {
+      result.set("resolved_by", "hall_sensor");
+      return EdgeVerdict::Done;
+    }
+    return EdgeVerdict::Unknown;  // cannot tell: the platform keeps it "interrupted" for a person to check
   });
   edge.begin(EDGE_KEY);
 }
@@ -97,8 +100,8 @@ void loop() {
   static uint32_t lastTemp = 0;
   if (millis() - lastTemp > 60000) {
     lastTemp = millis();
-    JsonDocument t;
-    t["c"] = temperatureRead();
+    EdgeFields<16> t;
+    t.set("c", temperatureRead());
     dispenser->emit("temperature", t);  // offline: kept in RAM, dropped with a report after 10 minutes
   }
   delay(20);

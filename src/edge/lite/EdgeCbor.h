@@ -1,4 +1,4 @@
-// AgentRuntime Edge Lite - the CBOR subset of the compact codec (spec 2.3, RFC 8949).
+// AgentRuntime Edge - the CBOR subset of the compact codec (spec 2.3, RFC 8949).
 // SPDX-License-Identifier: MIT
 //
 // Definite lengths only, no tags, simple values false/true/null, half/single/double floats on read, single or double
@@ -9,7 +9,10 @@
 #include <stdint.h>
 #include <string.h>
 
-namespace edgelite {
+#include "../EdgeApi.h"
+
+namespace edgecodec {
+inline namespace EDGE_API_NS {
 
 static const uint8_t kCborMaxDepth = 16;
 
@@ -79,6 +82,9 @@ class CborWriter {
     memcpy(_b + _len, p, n);
     _len += n;
   }
+  void be(uint64_t v, int n) {
+    for (int i = n - 1; i >= 0; --i) put((uint8_t)(v >> (8 * i)));
+  }
   size_t length() const { return _len; }
   bool overflow() const { return _over; }
 
@@ -89,9 +95,6 @@ class CborWriter {
       return;
     }
     _b[_len++] = c;
-  }
-  void be(uint64_t v, int n) {
-    for (int i = n - 1; i >= 0; --i) put((uint8_t)(v >> (8 * i)));
   }
   uint8_t* _b;
   size_t _cap, _len = 0;
@@ -206,4 +209,5 @@ inline bool cborNumber(const CborItem& it, double& out) {
   return false;
 }
 
-}  // namespace edgelite
+}  // inline namespace
+}  // namespace edgecodec

@@ -19,3 +19,18 @@
 #else
 #define EDGE_WITH_JSON 1
 #endif
+
+// Largest frame this build sends or accepts. The protocol allows 64 KB; boards with little RAM build with a lower cap
+// so that an oversized hello fails before connecting (InvalidCapabilities) instead of running out of memory. Default
+// 16 KB on RP2040 (Pico W, Pico 2 W), 8 KB on ESP8266, 64 KB elsewhere. Override with -DEDGE_MAX_FRAME_BYTES=<bytes>.
+#ifndef EDGE_MAX_FRAME_BYTES
+#if defined(ARDUINO_ARCH_RP2040)
+#define EDGE_MAX_FRAME_BYTES (16 * 1024)
+#elif defined(ARDUINO_ARCH_ESP8266)
+#define EDGE_MAX_FRAME_BYTES (8 * 1024)
+#else
+#define EDGE_MAX_FRAME_BYTES (64 * 1024)
+#endif
+#endif
+static_assert(EDGE_MAX_FRAME_BYTES >= 1024 && EDGE_MAX_FRAME_BYTES <= 64 * 1024,
+              "EDGE_MAX_FRAME_BYTES must be between 1 KB and the protocol's 64 KB");

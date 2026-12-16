@@ -10,6 +10,11 @@
 // EdgeTransport; persistence through an EdgeDurableStore.
 #pragma once
 
+#if defined(EDGE_API_LITE)
+#error "Include AgentRuntimeEdge.h (full build) or AgentRuntimeEdgeLite.h (Lite build), not both."
+#endif
+#define EDGE_API_FULL 1
+
 #include <ArduinoJson.h>
 
 #include <deque>
@@ -18,26 +23,14 @@
 #include <string>
 #include <vector>
 
+#include "EdgeApi.h"
+#include "EdgeConfig.h"
 #include "EdgeDurableStore.h"
+#include "EdgeFields.h"
 #include "EdgeHttpClient.h"
 #include "EdgeKeyStore.h"
 #include "EdgeProfile.h"
 #include "EdgeTransport.h"
-
-// Largest frame this build sends or accepts. The protocol allows 64 KB; boards with little RAM build with a lower cap
-// so that an oversized hello fails before connecting (InvalidCapabilities) instead of running out of memory. Default
-// 16 KB on RP2040 (Pico W, Pico 2 W), 8 KB on ESP8266, 64 KB elsewhere. Override with -DEDGE_MAX_FRAME_BYTES=<bytes>.
-#ifndef EDGE_MAX_FRAME_BYTES
-#if defined(ARDUINO_ARCH_RP2040)
-#define EDGE_MAX_FRAME_BYTES (16 * 1024)
-#elif defined(ARDUINO_ARCH_ESP8266)
-#define EDGE_MAX_FRAME_BYTES (8 * 1024)
-#else
-#define EDGE_MAX_FRAME_BYTES (64 * 1024)
-#endif
-#endif
-static_assert(EDGE_MAX_FRAME_BYTES >= 1024 && EDGE_MAX_FRAME_BYTES <= 64 * 1024,
-              "EDGE_MAX_FRAME_BYTES must be between 1 KB and the protocol's 64 KB");
 
 namespace EdgeProtocol {
 
@@ -117,35 +110,6 @@ std::string endpointIdFromKey(const std::string& key);
 
 }  // namespace EdgeProtocol
 
-enum class EdgeStatus {
-  Connecting,           // a connection attempt started
-  Connected,            // socket open, hello sent, waiting for welcome
-  Ready,                // welcome received; commands, events and state flow
-  Disconnected,         // the connection dropped; a reconnect is scheduled
-  Unauthorized,         // the server refused the key (HTTP 401); retried with backoff
-  Unavailable,          // the server could not check the key (HTTP 503); retried with backoff
-  Revoked,              // close "revoked": stopped until setKey() changes the key
-  InvalidCapabilities,  // the declarations break the capability rules; not connecting (see lastError())
-  ServerError,          // the server sent an error frame (detail: code)
-  Provisioning,         // asking for this board's own key with the provisioning key (beginProvisioned)
-  Provisioned,          // got the key and stored it (detail: endpoint id); connecting next
-  ProvisioningRefused,  // the provisioning key was refused (detail: code, for example already_provisioned); retried slowly
-  EnrollmentPending,    // waiting until an admin approves the board (HTTP 403 enrollment_pending); retried with backoff
-  KeyRotated,           // the platform rotated the endpoint key: the new key is stored and in use (no key in detail)
-};
-
-const char* edgeStatusName(EdgeStatus s);
-
-// Command handler: read `args`, do the work, fill `result`, return true. To fail, return false and set
-// result["error"] to a short message.
-typedef std::function<bool(JsonObject args, JsonObject result)> EdgeCommandHandler;
-
-// Desired-state handler: the cloud wants the keys in `desired` set (only those; a desired state may name some of the
-// state's keys). Apply them, then return true. To report the device's own reading afterwards, fill `state`; left
-// empty, the library reports the last reported state with the desired keys merged in. Return false when the state
-// could not be applied (a filled `state` is still reported, so the cloud sees what the device really has).
-typedef std::function<bool(JsonObject desired, JsonObject state)> EdgeDesiredHandler;
-
 // Delivery of a command (section 3 of the reliability spec). Every field is optional: the platform picks the preset
 // from the action class (read_only: online_only; undoable: queue_until_expiry; final: confirmed). A declaration can
 // only make the preset stricter.
@@ -159,65 +123,15 @@ struct EdgeCommandOptions {
 
 // How an event is kept until the platform acknowledges it (section 5.2).
 enum class EdgeDurability : uint8_t { Ram, Persistent };
-// What emit() does when the event's outbox space is full.
-enum class EdgeOverflow : uint8_t { DropOldest, DropNewest };
 struct EdgeEventOptions {
   EdgeDurability durability = EdgeDurability::Ram;
   bool fallbackRam = false;  // persistent only: keep in RAM when it cannot be persisted (emit() says so)
   EdgeOverflow overflow = EdgeOverflow::DropOldest;
   uint32_t maxAgeS = 0;      // 1-604800: dropped unsent when older (this boot only); 0: no limit
 };
-// State history of a resource (section 6.2): off sends only the latest state; ram or persistent send every changed
-// report() as an acknowledged history record.
-enum class EdgeStateHistory : uint8_t { Off, Ram, Persistent };
-
-// The outcome of emit() (section 5.2). ok() is true when the record is kept until the platform acknowledges it.
-struct EdgeEmit {
-  enum Outcome : uint8_t {
-    Persisted,         // committed to flash; survives power loss
-    BufferedVolatile,  // in the RAM outbox (a persistent event only with fallbackRam)
-    RejectedCapacity,  // outbox full and overflow drop_newest
-    RejectedBudget,    // flash write budget spent; persistent event without fallbackRam
-    RejectedSize,      // larger than the largest record that can be kept
-    StorageFailed,     // the flash write failed; persistent event without fallbackRam
-    RejectedRate,      // over the live event rate while connected and the RAM outbox is full
-    NotAccepted,       // unknown event, or a resource the platform did not accept
-  };
-  Outcome outcome;
-  EdgeEmit(Outcome o = NotAccepted) : outcome(o) {}
-  bool ok() const { return outcome == Persisted || outcome == BufferedVolatile; }
-  const char* name() const;  // "persisted", "buffered_volatile", "rejected_capacity", ...
-  bool operator==(Outcome o) const { return outcome == o; }
-  bool operator!=(Outcome o) const { return outcome != o; }
-};
-
-// An interrupted journal entry found at boot: the board restarted after committing the command's intent and before
-// committing its outcome (power cut, crash, watchdog). The resolver may read the hardware and say what happened.
-struct EdgeInterrupted {
-  const char* id;
-  const char* resource;
-  const char* command;
-  long long seq;
-};
-struct EdgeVerdict {
-  enum Kind : uint8_t { Unknown, Done, Failed } kind = Unknown;
-  std::string result;  // JSON object with Done ("" = none)
-  std::string error;   // code with Failed
-  static EdgeVerdict done(const char* resultJson = nullptr) {
-    EdgeVerdict v;
-    v.kind = Done;
-    v.result = resultJson ? resultJson : "";
-    return v;
-  }
-  static EdgeVerdict failed(const char* code) {
-    EdgeVerdict v;
-    v.kind = Failed;
-    v.error = code && *code ? code : "failed";
-    return v;
-  }
-  static EdgeVerdict unknown() { return EdgeVerdict(); }
-};
-typedef std::function<EdgeVerdict(const EdgeInterrupted&)> EdgeInterruptedHandler;
+// Says what happened to a command that was interrupted by a restart: read the hardware, then return Done (fill result)
+// or Failed (result.fail("why")), or Unknown when there is no way to tell.
+typedef std::function<EdgeVerdict(const EdgeInterrupted& command, EdgeResult& result)> EdgeInterruptedHandler;
 
 class EdgeClient;
 class EdgeOta;
@@ -240,8 +154,13 @@ class EdgeResource {
  public:
   // Declare a command. `inputSchema` is a JSON Schema (draft 2020-12) object as a string; `actionClass` is
   // "read_only", "undoable" or "final" (nullptr means final, the strictest). `options` sets the delivery policy.
-  EdgeResource& command(const char* name, const char* inputSchema, const char* actionClass, EdgeCommandHandler handler,
+  EdgeResource& command(const char* name, const char* inputSchema, const char* actionClass, EdgeHandler handler,
                         const char* description = nullptr, const EdgeCommandOptions& options = EdgeCommandOptions());
+  // The same with a handler that gets `ctx` first (an object, a pin number).
+  EdgeResource& command(const char* name, const char* inputSchema, const char* actionClass, EdgeCtxHandler handler, void* ctx,
+                        const char* description = nullptr, const EdgeCommandOptions& options = EdgeCommandOptions()) {
+    return command(name, inputSchema, actionClass, withCtx(handler, ctx), description, options);
+  }
   // Declare an event. `payloadSchema` defaults to {"type":"object"}. `options` sets durability and overflow.
   EdgeResource& event(const char* name, const char* payloadSchema = nullptr, const char* description = nullptr,
                       const EdgeEventOptions& options = EdgeEventOptions());
@@ -250,37 +169,41 @@ class EdgeResource {
   // Keep a history of this resource's state changes (default off: only the latest state is reported).
   EdgeResource& stateHistory(EdgeStateHistory history);
   // Handle the desired state set in the cloud (a workflow, an agent or the Console). It is called from loop() after
-  // each desired frame (sent after every welcome and on every change); the library then reports the state. Make it
-  // idempotent: the same desired state arrives again after every reconnect.
-  EdgeResource& onDesired(EdgeDesiredHandler handler);
+  // each desired frame (sent after every welcome and on every change). `desired` has only the fields to change: apply
+  // them and return true. To report the device's own reading, fill `state`; left empty, the library reports the last
+  // reported state with the desired fields set. Return false when it could not be applied (a filled `state` is still
+  // reported). Make it idempotent: the same desired state arrives again after every reconnect.
+  EdgeResource& onDesired(EdgeHandler handler);
 
   // Record an event. The record goes into the outbox (RAM or flash, per the event's durability) and is sent, and
   // sent again after a reconnect, until the platform acknowledges it. `key` is an optional business idempotency key
   // (the platform drops a second event with the same key). Works offline too. See EdgeEmit for the outcomes.
-  EdgeEmit emit(const char* event, JsonVariantConst payload, const char* key = nullptr);
-  EdgeEmit emit(const char* event) { return emit(event, JsonVariantConst(), nullptr); }
-  EdgeEmit emitJson(const char* event, const char* payloadJson, const char* key = nullptr);
+  EdgeEmit emit(const char* event, const EdgeFieldsBase& payload, const char* key = nullptr);
+  EdgeEmit emit(const char* event) { return emit(event, EdgeFields<16>()); }
 
   // Report the current state. Without state history the latest state is kept and sent at most once a second, and
   // again after every reconnect. With state history every changed state becomes a history record. Returns false when
-  // the state is not a JSON object or is over the frame cap (or, with history, could not be kept: lastError()).
-  bool report(JsonVariantConst state);
-  bool reportJson(const char* stateJson);
+  // a value does not fit its field or the state is over the frame cap (or, with history, could not be kept): see
+  // lastError().
+  bool report(const EdgeFieldsBase& state);
 
   const char* key() const { return _key.c_str(); }
+  uint8_t index() const { return _index; }
 
  private:
   friend class EdgeClient;
   struct Command {
     std::string name, description, cls, schema;
-    std::vector<std::string> required;  // the input schema's "required" list, read once at declaration
-    EdgeCommandHandler handler;
+    std::vector<std::string> required;  // the required arguments, read once at declaration
+    EdgeHandler handler;
+    const EdgeCommandSpec* spec = nullptr;  // profile mode
     EdgeCommandOptions options;
     std::string delivery, tracking, retry;  // copies of the option strings
   };
   struct Event {
     std::string name, description, schema;
     EdgeEventOptions options;
+    const EdgeEventSpec* spec = nullptr;  // profile mode
   };
   struct Answer {
     std::string id;
@@ -288,20 +211,28 @@ class EdgeResource {
     long long seq = 0;
   };
 
-  EdgeResource(EdgeClient* client, const char* key, const char* name);
+  EdgeResource(EdgeClient* client, uint8_t index, const char* key, const char* name);
+  static EdgeHandler withCtx(EdgeCtxHandler h, void* ctx) {
+    return [h, ctx](const EdgeArgs& a, EdgeResult& r) { return h(ctx, a, r); };
+  }
+  bool reportJson(JsonVariantConst state);
+  EdgeEmit emit(const Event& e, const EdgeFieldsBase& payload, const char* key);
+  const EdgeValueSpec* stateSpec() const { return _spec && _spec->state.count ? &_spec->state : nullptr; }
   const Command* findCommand(const char* name) const;
   const Event* findEvent(const char* name) const;
   const Answer* findAnswer(const char* id) const;
   void storeAnswer(const char* id, long long seq, const std::string& frame);
 
   EdgeClient* _client;
+  uint8_t _index;
+  const EdgeResourceSpec* _spec = nullptr;  // profile mode
   std::string _key, _name, _stateSchema;
   EdgeStateHistory _history = EdgeStateHistory::Off;
   std::vector<Command> _commands;
   std::vector<Event> _events;
   Answer _answers[EdgeProtocol::kDedupWindow];
   size_t _answerNext = 0;
-  EdgeDesiredHandler _onDesired;
+  EdgeHandler _onDesired;
   std::string _desired;          // latest desired state (JSON) not yet applied
   bool _desiredPending = false;
   std::string _state;          // latest reported state (JSON), "" if none
@@ -367,18 +298,30 @@ class EdgeClient {
   // Ask the relay for a heartbeat (seconds; the relay keeps it within 30-240; 0 = its default, 120). Battery boards
   // ask for more; the client pings after that long without a frame.
   void setHeartbeat(uint16_t seconds) { _heartbeatAskS = seconds; }
-  uint32_t heartbeatMs() const { return _heartbeatMs; }
+  uint16_t heartbeatS() const { return (uint16_t)(_heartbeatMs / 1000); }
   // The largest frame body hello announces (max_rx, compact protocol spec 3.8): the relay splits welcome, recheck and
   // journal_ack to fit it. It may only lower this build's cap (EDGE_MAX_FRAME_BYTES); 0 = the cap.
   void setMaxRx(uint32_t bytes) {
     _maxRx = (bytes && bytes < EdgeProtocol::kMaxFrameBytes) ? bytes : (uint32_t)EdgeProtocol::kMaxFrameBytes;
   }
-  // Announce a published profile instead of the capability document (compact protocol spec 2.5): hello carries
-  // profile {number, version, hash} from the generated header's kProfile. Declare the same resources, commands and
-  // events with device() as before: the client still dispatches by name and checks the declarations, but they do not
-  // go over the air. The platform refuses a profile it does not know (unknown_profile, profile_mismatch,
-  // profile_not_allowed: InvalidCapabilities with the code); the client then tries again after 150-300 s.
-  void useProfile(const EdgeProfileRef& profile) { _profile = &profile; }
+  // Profile mode: announce a published profile instead of describing the device in the sketch (compact protocol spec
+  // 2.5). The generated header's kProfile declares the resources, commands, events and state; give the commands their
+  // handlers with onCommand. Call it first, and declare nothing with device(). The platform refuses a profile it does
+  // not know (ProfileRefused with the code); the client then tries again after 150-300 s.
+  void useProfile(const EdgeProfileRef& profile);
+  // Handle a command of the profile: the resource's index and the command's id from the generated header. False when
+  // the profile has no such command (the client then does not start: InvalidCapabilities).
+  bool onCommand(uint8_t resource, uint8_t command, EdgeHandler handler);
+  bool onCommand(uint8_t resource, uint8_t command, EdgeCtxHandler handler, void* ctx) {
+    return onCommand(resource, command, EdgeResource::withCtx(handler, ctx));
+  }
+  // Handle the desired state of a resource of the profile (see EdgeResource::onDesired).
+  bool onDesired(uint8_t resource, EdgeHandler handler);
+  // Events and state by number (see EdgeResource::emit and report). Without a profile, numbers follow the order of
+  // the declarations: resources from 0, the events of a resource from 1.
+  EdgeEmit emit(uint8_t resource, uint8_t event, const EdgeFieldsBase& payload, const char* key = nullptr);
+  EdgeEmit emit(uint8_t resource, uint8_t event) { return emit(resource, event, EdgeFields<16>()); }
+  bool report(uint8_t resource, const EdgeFieldsBase& state);
 
   // Signed over-the-air updates (Phase 5 part C, EdgeOta.h). product: the name compiled into this firmware;
   // publicKeyPem: the workspace's signing public key (ECDSA P-256 PEM); securityVersion: this image's anti-downgrade
@@ -392,7 +335,7 @@ class EdgeClient {
   void onOta(std::function<bool(const EdgeOtaOffer&)> cb, uint32_t retryAfterS = 900);
   EdgeOta* ota() { return _ota; }
 
-  // Declare a device resource. Declare everything before the first loop(); the capability document is sent in hello.
+  // Declare a device resource, or get one declared before (or by the profile). Declare everything before the first loop(); the capability document is sent in hello.
   EdgeResource& device(const char* key, const char* name = nullptr);
   EdgeResource* find(const char* key);
 
@@ -415,6 +358,7 @@ class EdgeClient {
   bool stopped() const { return _phase == Phase::Revoked || _phase == Phase::Invalid; }
   // True when the last welcome accepted the resource (and, if given, the command).
   bool accepted(const char* resourceKey, const char* command = nullptr) const;
+  bool accepted(int resource, int command = 0) const;  // by number
   bool pending(const char* resourceKey, const char* command = nullptr) const;
   // True when the last welcome listed the command as unavailable (for example: journal_required on a board without
   // a persistent store).
@@ -514,11 +458,15 @@ class EdgeClient {
   void handleWelcome(JsonDocument& d);
   void handleDisconnect(int httpStatus);
   void handleCommand(const Queued& q);
-  bool runJournaled(JsonDocument& d, EdgeResource* r, const EdgeResource::Command* c, const char* id, long long seq,
+  bool runJournaled(JsonDocument& d, const EdgeResource::Command* c, JsonVariantConst args, const char* id, long long seq,
                     const std::string& k);
+  // Runs a handler. True: done, with its result in `res` (truncated: it did not fit). False: failed, with `error`.
+  bool runHandler(const EdgeResource::Command& c, JsonVariantConst args, const char* id, JsonDocument& res, bool& truncated,
+                  std::string& error);
   void applyDesired();
   void answerRecheck(JsonArrayConst items);
   void answerRecheckItem(JsonObjectConst item);
+  EdgeResource* byIndex(uint8_t resource) const;
   void startAttempt();
   void loadKeyCandidates(const std::string& compiled);
   bool nextKeyCandidate();
@@ -593,6 +541,7 @@ class EdgeClient {
   uint32_t _lastRx = 0;
   uint32_t _heartbeatMs = EdgeProtocol::kHeartbeatDefaultS * 1000u;
   const EdgeProfileRef* _profile = nullptr;
+  const char* _declError = nullptr;  // a wrong declaration call: the client does not start
   uint16_t _heartbeatAskS = 0;
   uint32_t _maxRx = (uint32_t)EdgeProtocol::kMaxFrameBytes;
   bool _profileRefused = false;  // the hello's profile was refused: the next attempt waits 150-300 s

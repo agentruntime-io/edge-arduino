@@ -2,7 +2,6 @@
 // vectors agentruntime-mcp-go's relay/edgecodec produces (test/vectors/compact_frames.json).
 // Built without ArduinoJson on the include path: the Lite build must not need it.
 #define EDGE_LITE_OUTBOX_RECORDS 64  // the vectors' hello says outbox ram 64
-#define EDGE_LITE_HEARTBEAT_S 120
 #define EDGE_LITE_MAX_RX 1024
 #define EDGE_LOG_LEVEL 1
 #define EDGE_ARDUINO_VERSION "0.3.0"  // the vectors' hello was recorded with edge-arduino/0.3.0
@@ -83,7 +82,7 @@ static bool g_lastOn = false;
 
 struct Rig {
   FakeTransport t;
-  EdgeLite e{t};
+  EdgeClient e{t};
   Rig(bool profile = true) {
     t.rnd = 1;  // boot 1, as the vectors
     if (profile) {
@@ -96,6 +95,7 @@ struct Rig {
       });
     }
     e.setFirmwareVersion("relay-button-1.0");
+    e.setHeartbeat(120);  // as the vectors' hello
     e.begin("are_ep_test_secret");
   }
   void up(const char* welcome = kWelcomeProfile) {
@@ -160,13 +160,14 @@ TEST(event_state_and_ack_match_the_vectors) {
   r.up();
   EdgeFields<16> p;
   p.set(1, 3);
-  CHECK(r.e.emit(0, 1, p) == EdgeLiteEmit::BufferedVolatile);
-  EdgeFields<8> s;
+  CHECK(r.e.emit(0, 1, p) == EdgeEmit::BufferedVolatile);
+  EdgeFields<16> s;
   s.set(1, true);
   CHECK(r.e.report(0, s));
-  EdgeFields<8> tooSmall;
-  CHECK(!tooSmall.set(1, 70000));  // 10 bytes: refused, and the value is never sent in part
-  CHECK(r.e.emit(0, 1, tooSmall) == EdgeLiteEmit::NotAccepted);
+  EdgeFields<16> tooSmall;
+  tooSmall.set(1, 70000);             // 10 bytes
+  CHECK(!tooSmall.set(2, 70000));  // 10 more do not fit: refused, and the values are never sent in part
+  CHECK(r.e.emit(0, 1, tooSmall) == EdgeEmit::RejectedSize);
   r.e.loop();
   bool sawEvent = false, sawState = false;
   for (auto& f : r.t.sentBin) {
@@ -186,7 +187,7 @@ TEST(typed_fixed_values_round_trip) {
   p.set(1, 21.5);
   p.set(3, -4);
   uint8_t out[32];
-  int n = p.write(&kEvents[1].fields, false, out, sizeof(out));
+  int n = p.write(&kEvents[1].fields, nullptr, false, out, sizeof(out));
   CHECK_HEX(std::string((char*)out, n), "0241ac0000fffc");  // the vector's payload: bitmap (delta), 21.5f, -4
   EdgeArgs a(out, (size_t)n, &kEvents[1].fields);
   CHECK(a.getFloat(1) == 21.5);
@@ -195,10 +196,10 @@ TEST(typed_fixed_values_round_trip) {
   EdgeFields<16> bad;
   bad.set(3, 70000);  // over int16
   bad.set(1, 1.0);
-  CHECK(bad.write(&kEvents[1].fields, false, out, sizeof(out)) < 0);
+  CHECK(bad.write(&kEvents[1].fields, nullptr, false, out, sizeof(out)) < 0);
   EdgeFields<16> missing;
   missing.set(3, 1);
-  CHECK(missing.write(&kEvents[1].fields, false, out, sizeof(out)) < 0);  // celsius is required
+  CHECK(missing.write(&kEvents[1].fields, nullptr, false, out, sizeof(out)) < 0);  // celsius is required
 }
 
 TEST(refusals_never_run_the_handler) {
@@ -296,8 +297,8 @@ TEST(dynamic_description_hello_and_text_keys) {
   CHECK(hexOf(ack).find("a16572656c6179f5") != std::string::npos);  // {"relay": true} with a text key
   EdgeFields<24> p;  // a name-keyed value also keeps the name's pointer
   p.set("count", 3);
-  CHECK(relay.emit("button_pressed", p) == EdgeLiteEmit::BufferedVolatile);
-  CHECK(relay.emit("nope") == EdgeLiteEmit::NotAccepted);
+  CHECK(relay.emit("button_pressed", p) == EdgeEmit::BufferedVolatile);
+  CHECK(relay.emit("nope") == EdgeEmit::NotAccepted);
 }
 
 TEST(overflow_drops_the_oldest_and_reports_it) {
@@ -305,7 +306,7 @@ TEST(overflow_drops_the_oldest_and_reports_it) {
   for (int i = 0; i < 70; ++i) {  // 64 records; 6 over: the oldest are dropped, one drop report covers them
     EdgeFields<16> p;
     p.set(1, i);
-    CHECK(r.e.emit(0, 1, p) == EdgeLiteEmit::BufferedVolatile);
+    CHECK(r.e.emit(0, 1, p) == EdgeEmit::BufferedVolatile);
   }
   r.up();
   r.advance(1000, 100);
@@ -351,13 +352,10 @@ static int g_bigRuns = 0;
 struct TypedRig : Rig {
   TypedRig() : Rig(false) {
     e.useProfile(kProfileT);
-    e.onCommand(1, 1, [](const EdgeArgs& a, EdgeResult& r) {  // echo: b typed, the nested fields copied raw
+    e.onCommand(1, 1, [](const EdgeArgs& a, EdgeResult& r) {  // echo: b typed, the nested fields passed on
       r.set(1, a.getBool(1));
-      for (uint8_t n = 2; n <= 4; ++n) {
-        const uint8_t* p;
-        size_t len;
-        if (a.getRaw(n, &p, &len)) r.setRaw(n, p, len);
-      }
+      for (uint8_t n = 2; n <= 4; ++n)
+        if (a.has(n)) r.set(n, a.value(n));
       return true;
     });
     e.onCommand(1, 2, [](const EdgeArgs& a, EdgeResult& r) {  // big: a string of `bytes` characters
@@ -369,41 +367,30 @@ struct TypedRig : Rig {
   }
 };
 
-TEST(raw_cbor_items_round_trip) {
+TEST(received_values_pass_on_unchanged) {
   // {1: true, 2: [1, -2, 300], 3: {1: -7, 2: "in"}, 4: {"k": [1, "two", null, true]}}
   std::string args = unhex("a401f50283012119012c03a201260262696e04a1616b84016374776ff6f5");
   EdgeArgs a((const uint8_t*)args.data(), args.size(), &kTypesCommands[0].args);
-  const uint8_t* p = nullptr;
-  size_t len = 0;
-  CHECK(a.getRaw(2, &p, &len) && hexOf(std::string((const char*)p, len)) == "83012119012c");
-  CHECK(a.getRaw("obj", &p, &len) && hexOf(std::string((const char*)p, len)) == "a201260262696e");
-  CHECK(a.getRaw(4, &p, &len) && hexOf(std::string((const char*)p, len)) == "a1616b84016374776ff6f5");
-  CHECK(a.getRaw(1, &p, &len) && len == 1);  // any field of a CBOR value
-  CHECK(!a.getRaw(9, &p, &len));             // absent
-  // Copied into a result: the same bytes come out, keyed by field number.
+  CHECK(!a.value(9).has() && a.value(4).has());
   EdgeFields<128> r;
-  r.set(1, true);
-  for (uint8_t n = 2; n <= 4; ++n)
-    if (a.getRaw(n, &p, &len)) CHECK(r.setRaw(n, p, len));
+  for (uint8_t n = 1; n <= 4; ++n) CHECK(r.set(n, a.value(n)));
+  CHECK(!r.set(9, a.value(9)));
   uint8_t out[128];
-  int n = r.write(&kTypesCommands[0].result, true, out, sizeof(out));
+  int n = r.write(&kTypesCommands[0].result, nullptr, true, out, sizeof(out));
   CHECK(n > 0 && std::string((char*)out, (size_t)n) == args);
-  // Dynamic mode: text keys.
-  EdgeFields<128> d;
-  CHECK(d.setRaw("arr", (const uint8_t*)"\x82\x01\x02", 3));
-  n = d.write(nullptr, false, out, sizeof(out));
-  CHECK_HEX(std::string((char*)out, (size_t)n), "a163617272820102");
-  // Not one well-formed item: refused. A fixed value never takes a raw item.
+  // A value that is cut short is not passed on.
+  EdgeArgs cut((const uint8_t*)"\xa1\x61k\x82\x01", 5);
   EdgeFields<32> bad;
-  CHECK(!bad.setRaw(1, (const uint8_t*)"\x82\x01", 2));
-  CHECK(!bad.setRaw(1, (const uint8_t*)"\x01\x02", 2));
-  EdgeFields<32> fixedRaw;
-  CHECK(fixedRaw.setRaw(1, (const uint8_t*)"\xf5", 1));
-  CHECK(fixedRaw.write(&kCommands[0].result, false, out, sizeof(out)) == -1);
-  // A fixed value has no CBOR items.
+  CHECK(!bad.set("k", cut.value("k")));
+  // Fixed values: numbers and text are passed on with their type; an array never fits one.
   uint8_t fixedArgs[] = {0x01};
   EdgeArgs fa(fixedArgs, 1, &kCommands[0].args);
-  CHECK(fa.getBool(1) && !fa.getRaw(1, &p, &len));
+  EdgeFields<32> fixedOut;
+  CHECK(fa.getBool(1) && fixedOut.set(1, fa.value(1)));
+  CHECK(fixedOut.write(&kCommands[0].result, nullptr, false, out, sizeof(out)) >= 0);
+  EdgeFields<32> array;
+  CHECK(array.set(1, a.value(2)));
+  CHECK(array.write(&kCommands[0].result, nullptr, false, out, sizeof(out)) == -1);
 }
 
 TEST(typed_echo_required_field_and_truncated_result) {
@@ -544,6 +531,6 @@ int main() {
     printf("%s %s\n", g_failed == before ? "PASS" : "FAIL", g_test);
   }
   printf("\n%d tests, %d checks, %d failed\n", g_n, g_checks, g_failed);
-  printf("sizeof(EdgeLite) = %zu bytes (host, 64-bit)\n", sizeof(EdgeLite));
+  printf("sizeof(EdgeClient) = %zu bytes (host, 64-bit)\n", sizeof(EdgeClient));
   return g_failed ? 1 : 0;
 }

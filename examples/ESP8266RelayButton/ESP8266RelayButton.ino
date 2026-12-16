@@ -82,11 +82,11 @@ void setup() {
   relay = &edge.device("relay1", "Living room switch");
   relay->command("set_relay",
                  R"({"type":"object","properties":{"on":{"type":"boolean"}},"required":["on"],"additionalProperties":false})",
-                 "undoable", [](JsonObject args, JsonObject result) {
-                   relayOn = args["on"];
+                 "undoable", [](const EdgeArgs& args, EdgeResult& result) {
+                   relayOn = args.getBool("on");
                    digitalWrite(RELAY_PIN, relayOn ? HIGH : LOW);
                    digitalWrite(LED_PIN, relayOn ? LOW : HIGH);
-                   result["relay"] = relayOn;
+                   result.set("relay", relayOn);
                    return true;
                  });
   EdgeEventOptions persistent;
@@ -103,15 +103,15 @@ void loop() {
   static int last = HIGH, presses = 0;
   int now = digitalRead(BUTTON_PIN);
   if (last == HIGH && now == LOW) {
-    JsonDocument p;
-    p["count"] = ++presses;
-    relay->emit("button_pressed", p);
+    EdgeFields<24> payload;
+    payload.set("count", ++presses);
+    relay->emit("button_pressed", payload);
   }
   last = now;
   if (reportedOn != relayOn) {
-    JsonDocument s;
-    s["relay"] = reportedOn = relayOn;
-    relay->report(s);
+    EdgeFields<24> state;
+    state.set("relay", reportedOn = relayOn);
+    relay->report(state);
   }
   int c = Serial.read();
   if (c == 'b')

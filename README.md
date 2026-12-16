@@ -4,8 +4,8 @@ Connect a board to [AgentRuntime](https://agentruntime.io). Workflows and agents
 workflows, and its last reported state is kept. The board keeps one outbound TLS WebSocket to the platform: no
 tunnel, no broker, no inbound port.
 
-**Status:** 0.4.0 adds the **Lite build** (`AgentRuntimeEdgeLite.h`: the compact binary protocol, no ArduinoJson,
-no heap after `begin()`; see "Lite build") and moves the heartbeat to the board: the board sends the pings, the
+**Status:** 0.4.0 adds the **Lite build** (`AgentRuntimeEdgeLite.h`: the compact binary protocol, no ArduinoJson; see
+"Full or Lite") and moves the heartbeat to the board: the board sends the pings, the
 platform no longer does. It needs the platform release that ships with it; boards on 0.3.0 or older reconnect about
 every 90 seconds while idle on that platform, so update them (see "Upgrading from 0.3.x"). On ESP32, build the full
 build with the "Minimal SPIFFS" partition scheme; Lite fits the default partition. 0.3.0 added **ESP8266**
@@ -26,11 +26,11 @@ Documentation: [Devices overview](https://docs.agentruntime.io/devices/overview)
 
 | Board | Adapter | State |
 |---|---|---|
-| ESP32 (Arduino-ESP32 core 4.0.0; also run with 3.3.12) | `EdgeEsp32Transport` (WiFiClientSecure + arduinoWebSockets) | Full build with core 4.0.0 (`esp32:esp32:esp32`): `examples/RelayButton` 1,263,156 bytes flash (96% of the default 1.25 MB app partition), 51,692 bytes static RAM. Use the "Minimal SPIFFS" partition scheme (1.9 MB app) for the full build: `RelayButton` 64%, `ReliableDispenser` 1,264,448 (64%), `ProvisionedRelay` 1,300,004 (66%), `OtaRelay` 1,329,620 (67%). The Lite build (`examples/LiteRelayButton`, 1,157,736, 88%) fits the default partition, also on the ESP32-C3. 0.2.0 ran against production in Espressif QEMU (core 3.3.12); not yet run on a physical board |
-| ESP32 over MQTT (same core) | `EdgeEsp32MqttTransport` (ESP-IDF esp-mqtt, MQTT over secure WebSocket) | `examples/MqttSleepySensor` compiles (`esp32:esp32:esp32`, Minimal SPIFFS): 1,211,116 bytes flash, 51,628 bytes static RAM. Passes the conformance checklist and the reliability checks over MQTT with the host client (`MQTT=1 scripts/run-conformance.sh`); not yet run on a board, and MQTT is not yet switched on at `router.agentruntime.io` |
-| Raspberry Pi Pico W (RP2040; Arduino-Pico core 6.5.0, other versions untested) | `EdgePicoTransport` (BearSSL WiFiClientSecure + arduinoWebSockets) | Compiled, not yet run on hardware. `examples/PicoWRelayButton` (with the LittleFS store) compiles (`rp2040:rp2040:rpipicow`): 561,852 bytes flash, 73,836 bytes static RAM (Lite: 472,512 / 78,076) |
-| Raspberry Pi Pico 2 W (RP2350, Arm; Arduino-Pico core 6.5.0) | `EdgePicoTransport` | Compiled, not yet run on hardware. `rp2040:rp2040:rpipico2w`: 542,396 bytes flash, 76,336 bytes static RAM. RISC-V mode (`arch=riscv`): 603,396 bytes flash, 91,844 bytes static RAM, compile check only |
-| ESP8266 (ESP-12E/F: NodeMCU, Wemos D1 mini; ESP8266 Arduino core 3.1.2) | `EdgeEsp8266Transport` (BearSSL WiFiClientSecure + arduinoWebSockets) | Compiled, not yet run on hardware. `examples/ESP8266RelayButton` (with the LittleFS store) compiles (`esp8266:esp8266:nodemcuv2`): 482,380 bytes code in flash, 37,760 bytes static RAM (of 80 KB); Lite 384,428 / 36,468 and no protocol heap. WebSocket only: no MQTT, no over-the-air updates, no `beginProvisioned()` |
+| ESP32 (Arduino-ESP32 core 4.0.0; also run with 3.3.12) | `EdgeEsp32Transport` (WiFiClientSecure + arduinoWebSockets) | Full build with core 4.0.0 (`esp32:esp32:esp32`): `examples/RelayButton` 1,266,848 bytes flash (96% of the default 1.25 MB app partition), 51,700 bytes static RAM. Use the "Minimal SPIFFS" partition scheme (1.9 MB app) for the full build: `RelayButton` 64%, `ReliableDispenser` 1,268,548 (64%), `ProvisionedRelay` 1,303,072 (66%), `OtaRelay` 1,332,532 (67%). The Lite build (`examples/ProfileRelayButton`, 1,159,780 / 56,260, 88%) fits the default partition, also on the ESP32-C3. 0.2.0 ran against production in Espressif QEMU (core 3.3.12); not yet run on a physical board |
+| ESP32 over MQTT (same core) | `EdgeEsp32MqttTransport` (ESP-IDF esp-mqtt, MQTT over secure WebSocket) | `examples/MqttSleepySensor` compiles (`esp32:esp32:esp32`, Minimal SPIFFS): 1,214,068 bytes flash, 51,636 bytes static RAM. Passes the conformance checklist and the reliability checks over MQTT with the host client (`MQTT=1 scripts/run-conformance.sh`); not yet run on a board, and MQTT is not yet switched on at `router.agentruntime.io` |
+| Raspberry Pi Pico W (RP2040; Arduino-Pico core 6.5.0, other versions untested) | `EdgePicoTransport` (BearSSL WiFiClientSecure + arduinoWebSockets) | Compiled, not yet run on hardware. `examples/PicoWRelayButton` (with the LittleFS store) compiles (`rp2040:rp2040:rpipicow`): 564,716 bytes flash, 73,844 bytes static RAM |
+| Raspberry Pi Pico 2 W (RP2350, Arm; Arduino-Pico core 6.5.0) | `EdgePicoTransport` | Compiled, not yet run on hardware. `rp2040:rp2040:rpipico2w`: 545,020 bytes flash, 76,340 bytes static RAM. RISC-V mode (`arch=riscv`): 606,232 bytes flash, 91,844 bytes static RAM, compile check only |
+| ESP8266 (ESP-12E/F: NodeMCU, Wemos D1 mini; ESP8266 Arduino core 3.1.2) | `EdgeEsp8266Transport` (BearSSL WiFiClientSecure + arduinoWebSockets) | Compiled, not yet run on hardware. `examples/ESP8266RelayButton` (with the LittleFS store) compiles (`esp8266:esp8266:nodemcuv2`): 485,116 bytes code in flash, 37,984 bytes static RAM (of 80 KB). WebSocket only: no MQTT, no over-the-air updates, no `beginProvisioned()` |
 | Anything else | Write an `EdgeTransport` ([PORTING.md](PORTING.md)) | |
 
 ## Quick start (ESP32, Pico W, Pico 2 W, ESP8266)
@@ -43,9 +43,9 @@ Documentation: [Devices overview](https://docs.agentruntime.io/devices/overview)
    **Sketch > Include Library > Add .ZIP Library**.
 2. In the AgentRuntime Console, open **Devices** and choose **Add endpoint**. Copy the firmware line it shows once,
    `#define EDGE_KEY "are_…"`.
-3. Open `examples/RelayButton` (ESP32), `examples/PicoWRelayButton` (Pico W, Pico 2 W) or
-   `examples/ESP8266RelayButton` (NodeMCU, Wemos D1 mini), paste that line over its
-   `#define EDGE_KEY` line, set `WIFI_SSID` and `WIFI_PASS`, and upload it.
+3. Open `examples/RelayButton` (ESP32, Pico W, Pico 2 W, ESP8266), paste that line over its `#define EDGE_KEY` line, set
+   `WIFI_SSID` and `WIFI_PASS`, and upload it. `examples/PicoWRelayButton` and `examples/ESP8266RelayButton` add a file
+   store in flash, so commands and events also survive a restart.
 
 For the Pico boards, install the Arduino-Pico core first: add
 `https://github.com/earlephilhower/arduino-pico/releases/download/global/package_rp2040_index.json` to the board
@@ -73,10 +73,11 @@ void setup() {
   edge.begin("are_ep_…");                       // router.agentruntime.io:443, TLS
   relay = &edge.device("relay1", "Living room switch");
   relay->command("set_relay", R"({"type":"object","properties":{"on":{"type":"boolean"}},"required":["on"]})",
-                 "undoable", [](JsonObject args, JsonObject result) {
-                   digitalWrite(26, args["on"] ? HIGH : LOW);   // set, never toggle
-                   result["relay"] = args["on"];
-                   return true;                                // false + result["error"] = "…" to fail
+                 "undoable", [](const EdgeArgs& args, EdgeResult& result) {
+                   bool on = args.getBool("on");
+                   digitalWrite(26, on ? HIGH : LOW);   // set, never toggle
+                   result.set("relay", on);
+                   return true;                        // or result.fail("why"); return false;
                  });
   relay->event("button_pressed");
   relay->state(R"({"type":"object","properties":{"relay":{"type":"boolean"}}})");
@@ -84,35 +85,104 @@ void setup() {
 
 void loop() {
   edge.loop();                                     // connect, reconnect, ping, commands, state
-  // relay->emit("button_pressed", payload);       // when something happens
-  // relay->report(stateDoc);                      // when the state changes
+  // EdgeFields<32> state;                        // 32 bytes of room for the values
+  // state.set("relay", true);
+  // relay->report(state);                        // when the state changes
+  // relay->emit("button_pressed");               // when something happens (values: emit("…", fields))
 }
 ```
 
 A workflow step then calls the `devices` tools: `device_command` with `set_relay {"on": true}` switches the relay and
 returns the device's answer; a device trigger on `button_pressed` starts a workflow.
 
-## Lite build: compact protocol, small boards
+## Full or Lite
 
-`#include <AgentRuntimeEdgeLite.h>` instead of `AgentRuntimeEdge.h` gives the Lite build: the compact binary protocol
-(`op u8, len u16` frames, numbered resources, commands and events, typed values), the device-driven heartbeat, commands
-with dedupe and recheck answers, plain and desired state, and acknowledged events kept in RAM. It is header-only and
-uses no ArduinoJson: a sketch that includes only this header compiles and links no JSON code
-(`scripts/compile-boards.sh` fails a Lite build whose linker map names ArduinoJson). It does not have the persistent
-journal and outbox, OTA, MQTT, provisioning or key rotation; a command the platform tracks in a journal is refused
-`journal_required` and never executed. Use the full build for those.
+The library has two builds. Your sketch is the same for both; the `#include` line picks one:
 
-Two ways to describe the device:
+```cpp
+#include <AgentRuntimeEdge.h>        // the full build
+#include <AgentRuntimeEdgeLite.h>    // the Lite build
+```
 
-- **Profile mode** (`examples/LiteRelayButton`). Publish a profile in the Console (**Devices > Profiles**) and download
-  its Arduino header. The board sends only the profile's number, version and an 8-byte hash; field names never go
-  over the air and values are fixed-width where the fields allow it.
+Start with the full build. Change to Lite when the firmware does not fit the board, or when the board runs out of
+memory.
+
+| | Full | Lite |
+|---|---|---|
+| Commands, events, state, desired state, device profiles | yes | yes |
+| Events wait in RAM while the board is offline | yes | yes |
+| Remembers commands and events across a restart (class `final` commands, persistent events, `onInterrupted`) | yes | no |
+| Over-the-air updates, MQTT, provisioning, automatic key rotation | yes | no |
+| Lambdas that capture variables | yes | no: use globals, or pass a pointer (below) |
+| Needs the ArduinoJson library | yes | no |
+| Talks to the platform in | JSON | the compact binary protocol |
+
+If a sketch uses something Lite does not have, it stops compiling with Lite, and the error names the feature and says
+to include `AgentRuntimeEdge.h`. Include only one of the two headers; both in one sketch is an error.
+
+Two differences show only at run time. Lite refuses a `final` command with `journal_required` instead of running it,
+because it cannot remember it across a restart. And a Lite result has a fixed size (96 bytes, see "Lite sizes"): a
+larger one is answered `result_truncated`, without the values.
+
+### Handlers and values
+
+A command handler reads its arguments from `EdgeArgs` and puts its answer in `EdgeResult`:
+
+```cpp
+bool setPump(const EdgeArgs& args, EdgeResult& result) {
+  int speed = args.getInt("speed", 50);               // 50 when the field is missing
+  EdgeArgs limits = args.object("limits");            // a nested object
+  EdgeArray steps = args.array("steps");              // an array: steps.length(), steps.getInt(0)
+  if (speed > limits.getInt("max", 100)) {
+    result.fail("too_fast");                          // the command failed, and why
+    return false;
+  }
+  result.set("speed", speed);
+  return true;
+}
+```
+
+Values you send, with an event or a state, go into `EdgeFields<N>`. N is the room in bytes; a list is an `EdgeList<N>`:
+
+```cpp
+EdgeFields<96> values;
+values.set("temperature", 21.5);
+EdgeList<32> levels;
+levels.add(1);
+levels.add(2);
+values.set("levels", levels);
+EdgeEmit e = sensor->emit("measured", values);
+if (!e.ok()) Serial.println(e.name());                // for example rejected_size: the values did not fit
+```
+
+| Read | Write |
+|---|---|
+| `has`, `getBool`, `getInt`, `getUint`, `getFloat`, `getString`, `getBytes`, `getEnum` | `set`, `setBytes`, `setEnum` (a list: `add`, `addBytes`, `addEnum`) |
+| `object("x")`, `array("x")` | `set("x", fields)`, `set("x", list)` |
+| `value("x")`: a value of any type | `set("x", args.value("x"))` passes it on unchanged |
+
+A getter gives its default when the field is missing or has another type. `getString` gives an `EdgeStr`: it points into
+the received message and has no closing zero, so use `.equals("on")` or `.copy(buffer, sizeof buffer)`.
+
+To give a handler an object of yours in both builds, pass a pointer:
+
+```cpp
+bool setPin(void* pin, const EdgeArgs& args, EdgeResult&) { digitalWrite(*(int*)pin, args.getBool("on")); return true; }
+relay->command("set", schema, "undoable", setPin, &relayPin);
+```
+
+### Describe the device in the sketch, or with a profile
+
+- **In the sketch** (`examples/RelayButton`): `device()`, `command()`, `event()` and `state()` with JSON Schema strings,
+  as in the quick start. Fields go by name.
+- **With a profile** (`examples/ProfileRelayButton`): publish a profile in the Console (**Devices > Profiles**) and
+  download its Arduino header. The board sends only the profile's number, version and an 8-byte hash when it connects.
+  The header has a constant for every resource, command, event and field. **Save as profile** in the Console turns a
+  device described in a sketch into a profile.
 
   ```cpp
-  #include <AgentRuntimeEdgeLite.h>
   #include "relay_button_profile.h"   // generated from the published profile
   namespace P = RelayButton::Relay1;
-  AgentRuntimeEdgeLite edge;
   // setup():
   edge.useProfile(RelayButton::kProfile);
   edge.onCommand(P::index, P::SetRelay::id, [](const EdgeArgs& a, EdgeResult& r) {
@@ -122,34 +192,29 @@ Two ways to describe the device:
   edge.begin(EDGE_KEY);               // loop(): edge.loop();
   ```
 
-- **Dynamic mode** (`examples/LiteDynamicRelay`). Describe resources in the sketch with JSON Schema strings, as in the
-  full build; values travel as CBOR maps with text keys. **Save as profile** in the Console turns a described device
-  into a profile.
+Both ways work in both builds. With a profile an enum is its index (`getEnum`, `setEnum`, and the constants in the
+header) and bytes are bytes; described in the sketch, an enum is its text and bytes are base64 text.
 
-Nested fields (arrays, objects, `any`) are read and written as CBOR items: `EdgeArgs::getRaw()` gives a field's
-encoded item and `EdgeFields::setRaw()` writes one (CBOR-encoded values only; a fixed value refuses it). A command
-whose result does not fit the handler's buffer or a frame is answered `result_truncated`, without the result; a
-command missing a required field of its profile is refused `invalid_args` and not run.
+### Lite sizes
 
-Sizes are set at compile time with `#define`s placed before the `#include` (`src/edge/lite/EdgeLiteConfig.h`:
-resources, commands, events, the receive and send buffers, the RAM outbox, the answer window, the handler's result
-buffer). The settings are part
-of the class's link name, so two files built with different settings fail to link instead of misbehaving.
+Lite keeps everything in arrays of a fixed size. Change them with `#define`s before the `#include`
+(`src/edge/lite/EdgeLiteConfig.h`: resources, commands, events, the receive and send buffers, the RAM outbox, the
+answer window, the result's room). If two files of one sketch set different sizes, the sketch does not link.
 
-Sizes of `examples/LiteRelayButton` next to the full build's relay example, same cores and libraries (compiled, not
-yet run on a board):
+`examples/RelayButton` in both builds, with only the `#include` changed (compiled, not yet run on a board):
 
-| Board | Full build: flash / static RAM | Lite: flash / static RAM |
+| Board | Full: flash / static RAM | Lite: flash / static RAM |
 |---|---|---|
-| ESP32 (`esp32:esp32:esp32`, default partition) | 1,263,156 (96%) / 51,692 | 1,157,736 (88%) / 56,196 |
-| ESP32-C3 (default partition) | does not fit (1,354,777 on Minimal SPIFFS) | 1,243,309 (94%) / 45,172 |
-| Raspberry Pi Pico W | 561,852 / 73,836 | 472,512 / 78,076 |
-| ESP8266 (NodeMCU), code in flash / RAM | 482,380 / 37,760 | 384,428 / 36,468 |
+| ESP32 | 1,266,848 / 51,700 | 1,160,952 / 56,268 |
+| ESP32-C3 | 1,359,217 / 40,668 | 1,247,639 / 45,244 |
+| Raspberry Pi Pico W | 536,304 / 73,540 | 475,472 / 78,148 |
+| ESP8266 | 452,156 / 37,264 | 385,720 / 36,876 |
 
-Lite keeps its buffers in static RAM and allocates nothing after `begin()`. The full build allocates about 11 KB on
-the heap at run time, so Lite leaves more free heap even where its static RAM is higher. Over the air, Lite's hello is
-94 bytes (733 in JSON), a command 25 and its ack 12 (154 and 92), and an idle connection costs about 138 KB a day
-(the device pings after two minutes of silence).
+Lite's own code allocates nothing on the heap after `begin()`. The WebSocket library under it (arduinoWebSockets) still
+allocates a buffer for each message it receives and frees it again, and so does the TLS library when it connects. The
+full build allocates about 11 KB at run time on top of that, so Lite leaves more free heap even where its static RAM is
+higher. Over the air, Lite's hello is 94 bytes (733 in JSON), a command 25 and its ack 12 (154 and 92), and an idle
+connection costs about 138 KB a day (the device pings after two minutes of silence).
 
 ## Upgrading from 0.3.x
 
@@ -161,7 +226,7 @@ unchanged. What else changed in the full build:
 
 - `edge.setHeartbeat(seconds)` asks the platform for another interval (it clamps it, 30 to 240 seconds by default).
 - `edge.useProfile(...)` announces a profile published in the Console instead of the capability document, with the
-  header the Console generates (see "Lite build").
+  header the Console generates (see "Full or Lite").
 - A command missing a field its schema marks required is refused `invalid_args` and not run.
 - A volatile command whose result does not fit is answered `result_truncated`; `result_too_large` is gone.
 - After the platform refuses the profile (`unknown_profile`, `profile_mismatch`, `profile_not_allowed`), the board
@@ -244,10 +309,10 @@ reset: the platform then sees a new generation of the board).
 **The resolver.** After a power cut in the middle of a journal-tracked command:
 
 ```cpp
-edge.onInterrupted([](const EdgeInterrupted& in) {      // once per interrupted command, after boot
-  if (motorCounterMoved()) return EdgeVerdict::done(R"({"items":1})");
-  if (motorNeverStarted()) return EdgeVerdict::failed("not_started");
-  return EdgeVerdict::unknown();                         // stays "interrupted" for a person to check
+edge.onInterrupted([](const EdgeInterrupted& in, EdgeResult& result) {   // once per interrupted command, after boot
+  if (motorCounterMoved()) return result.set("items", 1), EdgeVerdict::Done;
+  if (motorNeverStarted()) return result.fail("not_started"), EdgeVerdict::Failed;
+  return EdgeVerdict::Unknown;                           // stays "interrupted" for a person to check
 });
 ```
 
@@ -422,34 +487,36 @@ out of the welcome with error `unsupported_transport`.
 
 ## API
 
+Every call is in both builds unless it says "full only".
+
 | Call | |
 |---|---|
 | `edge.begin(key, host = "router.agentruntime.io", port = 443, path = "/v1/edge/connect")` | Start; connects from `loop()` |
-| `edge.device(key, name)` → `EdgeResource&` | Declare a device (keys match `^[a-z][a-z0-9_]{0,62}$`) |
-| `r.command(name, inputSchema, actionClass, handler, description = nullptr, options = {})` | `actionClass`: `read_only`, `undoable` or `final` (missing = `final`); `EdgeCommandOptions` sets the delivery (see "Reliability") |
-| `r.event(name, payloadSchema = {"type":"object"}, description = nullptr, options = {})` | `EdgeEventOptions`: durability, fallback, overflow, max age |
-| `r.state(stateSchema)`, `r.stateHistory(EdgeStateHistory::Off/Ram/Persistent)` | |
-| `r.emit(event, payload, key = nullptr)`, `r.emitJson(event, json, key)` → `EdgeEmit` | Record an event (works offline); `key` is an optional business idempotency key; `.ok()`, `.name()` |
-| `r.report(state)`, `r.reportJson(json)` | Report the current state |
-| `r.onDesired(handler)` | Apply the desired state set in the cloud: `handler(desired, state)` gets only the keys to set, returns `true` when applied, may fill `state` with the device's reading; the library then reports the state (the last state with the desired keys set when `state` is left empty). Called from `loop()` after every welcome and every change, so make it idempotent |
+| `edge.device(key, name)` → `EdgeResource&` | Declare a device (keys match `^[a-z][a-z0-9_]{0,62}$`), or get one declared before |
+| `r.command(name, inputSchema, actionClass, handler, description = nullptr, options = {})` | `actionClass`: `read_only`, `undoable` or `final` (missing = `final`); `handler(args, result)`, or `handler(pointer, args, result)` with the pointer after it; `EdgeCommandOptions` sets the delivery (see "Reliability") |
+| `r.event(name, payloadSchema = {"type":"object"}, description = nullptr, options = {})` | `EdgeEventOptions` (full only): durability, fallback, overflow, max age |
+| `r.state(stateSchema)`, `r.stateHistory(EdgeStateHistory::Off/Ram/Persistent)` (full only) | |
+| `r.emit(event)`, `r.emit(event, fields)` → `EdgeEmit` | Record an event (works offline, after `begin()`); `.ok()`, `.name()`. Full only: a third argument, your own idempotency key |
+| `r.report(fields)` | Report the current state |
+| `r.onDesired(handler)` | Apply the desired state set in the cloud: `handler(desired, state)` gets only the fields to set, returns `true` when applied, may fill `state` with the device's reading; the library then reports the state (the last state with the desired fields set when `state` is left empty). Called from `loop()` after every welcome and every change, so make it idempotent |
+| `edge.useProfile(Gen::kProfile)`, `edge.onCommand(resource, command, handler)`, `edge.emit(resource, event, fields)`, `edge.report(resource, fields)`, `edge.onDesired(resource, handler)` | A device described by a published profile, with the numbers from its generated header (see `profiles/`) |
 | `edge.loop()` | Call often |
 | `edge.idle()`, `edge.queuedCommands()` | Sleepy boards: true once the commands queued for this board (`welcome.queued`) are handled, nothing waits to be sent and every record is acknowledged |
 | `edge.sleep(seconds)` | Tell the platform the board sleeps (1 s to 7 days), then close; waits up to 5 s for unacknowledged records first; reconnects after `seconds` if the board stays awake |
-| `edge.useStore(store)`, `edge.useFileStore(LittleFS, "/edge")` (ESP32, Pico, ESP8266), `edge.setJournalSlots(n)`, `edge.setOutboxCapacity(ram, bytes, persistent)` | Where and how much the journal and outbox keep (before `begin()`) |
-| `edge.onInterrupted(cb)` | Resolve journal-tracked commands interrupted by a restart |
-| `edge.storageHealthJson()`, `edge.wipeDurableStore()`, `edge.unavailable(resource, command)` | Storage health; factory reset of the store; commands the platform cannot offer now (`welcome.unavailable`) |
-| `edge.epoch()`, `edge.generation()`, `edge.boot()`, `edge.outboxRam()`, `edge.outboxPersistent()`, `edge.budgetLeft()` | Diagnostics |
-| `AgentRuntimeEdgeMqtt edge;` `edge.begin(key, host, port = 443, path = "/v1/edge/mqtt")` (ESP32) | The same client over MQTT (see above); `edge.transport().setKeepalive(s)`, `useTcp(true)` for `mqtts://` on port 8883 |
-| `edge.ready()`, `edge.stopped()`, `edge.accepted(resource, command)`, `edge.pending(…)` | Connection and approval state |
-| `edge.onStatus(cb)`, `edge.setLogger(fn)`, `edge.lastError()` | Diagnostics |
-| `edge.beginProvisioned(provisioningKey, host, port)` (ESP32) | Use the key stored in NVS, else trade the provisioning key for one once (see above) |
-| `edge.forgetStoredKey()`, `edge.hasKey()`, `edge.enrollmentPending()` | Provisioning state |
+| Full only: `edge.useStore(store)`, `edge.useFileStore(LittleFS, "/edge")` (ESP32, Pico, ESP8266), `edge.setJournalSlots(n)`, `edge.setOutboxCapacity(ram, bytes, persistent)` | Where and how much the journal and outbox keep (before `begin()`) |
+| Full only: `edge.onInterrupted(cb)` | Resolve journal-tracked commands interrupted by a restart |
+| Full only: `edge.storageHealthJson()`, `edge.wipeDurableStore()`, `edge.unavailable(resource, command)` | Storage health; factory reset of the store; commands the platform cannot offer now (`welcome.unavailable`) |
+| `edge.epoch()`, `edge.generation()`, `edge.boot()`, full only: `edge.outboxRam()`, `edge.outboxPersistent()`, `edge.budgetLeft()` | Diagnostics |
+| Full only: `AgentRuntimeEdgeMqtt edge;` `edge.begin(key, host, port = 443, path = "/v1/edge/mqtt")` (ESP32) | The same client over MQTT (see above); `edge.transport().setKeepalive(s)`, `useTcp(true)` for `mqtts://` on port 8883 |
+| `edge.ready()`, `edge.stopped()`, `edge.accepted(resource, command)`, `edge.pending(…)` (full only) | Connection and approval state |
+| `edge.onStatus(cb)`, `edge.setLogger(fn)`, `edge.lastError()` | Diagnostics: `cb(EdgeStatus status, const char* detail)`, `edgeStatusName(status)` gives the text |
+| Full only: `edge.beginProvisioned(provisioningKey, host, port)` (ESP32) | Use the key stored in NVS, else trade the provisioning key for one once (see above) |
+| Full only: `edge.forgetStoredKey()`, `edge.hasKey()`, `edge.enrollmentPending()` | Provisioning state |
 | `edge.setKey(key)`, `edge.setFirmwareVersion(fw)`, `edge.end()` | With a key store, `setKey()` also stores the key |
-| `edge.setHeartbeat(seconds)`, `edge.heartbeatMs()` | The board pings after this long without a frame from the platform (the platform keeps it within 30-240 s; default 120) and reconnects after another 30 s of silence. Battery boards ask for more |
-| `edge.useProfile(Gen::kProfile)` | Announce a published profile (number, version, hash from its generated header) instead of the capability document. Declare the same resources and commands with `device()` as before; they no longer go over the air (see `profiles/`) |
-| `edge.useKeyStore(store)` (before `begin(key)`), `edge.rotatesKeys()` | Automatic key rotation for a compiled-in key (see above) |
-| `edge.enableOta(product, publicKeyPem, securityVersion)` (ESP32) | Signed over-the-air updates (see above); other boards: `EdgeClient::enableOta(…, platform)` with an `EdgeOtaPlatform` |
-| `edge.addOtaKey(pem)`, `edge.onOta(cb, retryAfterS = 900)`, `edge.ota()` | Second trusted key; defer offers; state (`ota()->phase()`, `securityVersion()`) |
+| `edge.setHeartbeat(seconds)`, `edge.heartbeatS()` | The board pings after this long without a frame from the platform (the platform keeps it within 30-240 s; default 120) and reconnects after another 30 s of silence. Battery boards ask for more |
+| Full only: `edge.useKeyStore(store)` (before `begin(key)`), `edge.rotatesKeys()` | Automatic key rotation for a compiled-in key (see above) |
+| Full only: `edge.enableOta(product, publicKeyPem, securityVersion)` (ESP32) | Signed over-the-air updates (see above); other boards: `EdgeClient::enableOta(…, platform)` with an `EdgeOtaPlatform` |
+| Full only: `edge.addOtaKey(pem)`, `edge.onOta(cb, retryAfterS = 900)`, `edge.ota()` | Second trusted key; defer offers; state (`ota()->phase()`, `securityVersion()`) |
 | `edge.transport().useTls(false)`, `edge.transport().setCACert(pem)` | Adapter options, ESP32, Pico and ESP8266 (plain `ws://` only for the local test server) |
 | `edge.transport().setNtpServers(a, b)`, `setNtpTimeoutMs(ms)`, `clockSource()` | Pico and ESP8266 adapters: clock before TLS (`clockSourceName()` gives `ntp`, `build_time`, `already_set`) |
 
@@ -515,10 +582,15 @@ scripts/run-host-tests.sh       # protocol core on the desktop with a fake trans
 scripts/run-conformance.sh      # the core over real sockets against the conformance server (needs Go)
 RELIABILITY=1 scripts/run-conformance.sh          # RC1-RC10 (about 6 minutes with the 2-minute outage)
 RELIABILITY=1 MQTT=1 scripts/run-conformance.sh   # the same over MQTT
+scripts/check-needs-full.sh     # what Lite does not have fails to compile with a message (part of run-host-tests.sh)
 scripts/compile-boards.sh       # compile the examples for ESP32, Pico W, Pico 2 W (Arm and RISC-V), ESP8266 with arduino-cli
+scripts/compile-boards.sh "" swap   # only the examples compiled with both headers
 ```
 
-The host tests run three times: with the default 64 KB frame cap, the 16 KB cap of the RP2040 build and the 8 KB cap
+`test/host/test_api.cpp` is one suite for the sketch API and runs against both builds, and `compile-boards.sh` compiles
+the shared examples with both headers, changing only the `#include` line.
+
+The core tests run three times: with the default 64 KB frame cap, the 16 KB cap of the RP2040 build and the 8 KB cap
 of the ESP8266 build.
 `test/host/test_reliability.cpp` covers the journal (reservation, eviction, high-water mark, retire, resolver), the
 receive path (epoch, deadline, dedupe, replay protection, latest-wins), every `emit()` outcome and the write budget,

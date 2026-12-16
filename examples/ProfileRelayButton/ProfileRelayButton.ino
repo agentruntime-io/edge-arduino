@@ -1,17 +1,19 @@
-// AgentRuntime Edge Lite demo, profile mode: the relay and button of RelayButton on the compact binary protocol, with
-// no ArduinoJson in the build. Runs on ESP32, ESP8266 (NodeMCU) and Raspberry Pi Pico W / Pico 2 W.
+// AgentRuntime Edge demo with a device profile: the relay and button of RelayButton, described by a published profile
+// instead of in the sketch. The device sends only the profile's number, version and an 8-byte hash when it connects;
+// the platform has the rest. Runs on ESP32, ESP8266 (NodeMCU) and Raspberry Pi Pico W / Pico 2 W.
 //   command set_relay {on}   (class undoable; sets, never toggles, so a repeated command is harmless)
 //   event   button_pressed {count}
 //   state   {relay}
 // relay_button_profile.h is generated from profile.json (platform profile 1, "platform.relay_button"): Console >
 // Devices > Profiles > Download Arduino header, or `agentruntime edge profile code platform.relay_button@1 --lang
-// arduino`. The device sends only the profile's number, version and an 8-byte hash in hello; the platform has the rest.
+// arduino`. It has a constant for every resource, command, event and field, so a typo does not compile.
 // Wiring: relay input on RELAY_PIN, push button from BUTTON_PIN to GND.
 #if defined(ARDUINO_ARCH_ESP8266)
 #include <ESP8266WiFi.h>
 #else
 #include <WiFi.h>
 #endif
+// The Lite build. For the full build change only this line to <AgentRuntimeEdge.h>.
 #include <AgentRuntimeEdgeLite.h>
 
 #include "relay_button_profile.h"
@@ -35,7 +37,7 @@ const int RELAY_PIN = 26, BUTTON_PIN = 4;
 #endif
 
 namespace P = RelayButton::Relay1;
-AgentRuntimeEdgeLite edge;
+AgentRuntimeEdge edge;
 bool relayOn = false, reportedOn = true;
 
 bool setRelay(const EdgeArgs& args, EdgeResult& result) {
@@ -54,8 +56,8 @@ void setup() {
 
   edge.useProfile(RelayButton::kProfile);
   edge.onCommand(P::index, P::SetRelay::id, setRelay);
-  edge.setFirmwareVersion("lite-relay-button-1.0");
-  edge.onStatus([](EdgeLiteStatus s, uint8_t code) { Serial.printf("edge: status %u code %u\n", (unsigned)s, code); });
+  edge.setFirmwareVersion("profile-relay-button-1.0");
+  edge.onStatus([](EdgeStatus s, const char* detail) { Serial.printf("edge: %s %s\n", edgeStatusName(s), detail); });
 #ifdef EDGE_TEST_SERVER
   edge.transport().useTls(false);
   edge.begin("are_ep_conformance_localtest", EDGE_TEST_SERVER, 8787);
@@ -70,13 +72,13 @@ void loop() {
   static uint16_t presses = 0;
   int now = digitalRead(BUTTON_PIN);
   if (last == HIGH && now == LOW) {
-    EdgeFields<8> p;
+    EdgeFields<16> p;
     p.set(P::ButtonPressed::Count, ++presses);
     edge.emit(P::index, P::ButtonPressed::id, p);
   }
   last = now;
   if (reportedOn != relayOn) {
-    EdgeFields<8> s;
+    EdgeFields<16> s;
     s.set(P::State::Relay, reportedOn = relayOn);
     edge.report(P::index, s);
   }

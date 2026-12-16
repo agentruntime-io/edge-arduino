@@ -1,8 +1,7 @@
 // The conformance server's test profile 901 (conformance/profile_901.json): the base test device (relay1) and the
-// resource "types" of the codec checks, as a Lite profile table in the shape of a generated header. The hash is the
+// resource "types" of the codec checks, as a profile table in the shape of a generated header. The hash is the
 // one the server pins (the first 8 bytes of SHA-256 of the table file with LF line endings, PORTING.md section 4).
-// Used by the host conformance client: the Lite build numbers and types frames with it, the full build announces its
-// number, version and hash.
+// Used by the host conformance client on both builds.
 #pragma once
 
 #include <stdint.h>
@@ -55,9 +54,20 @@ static const EdgeResourceSpec kResources[] = {
     {0, "relay1", kR0Commands, 1, kR0Events, 1, {kR0State, 1, 1}},
     {1, "types", kR1Commands, 3, nullptr, 0, {nullptr, 0, 0}},
 };
+
+// What the field table cannot say: the values of an enum, the fields of an object, the items of an array.
+static const char* const kR1C1EValues[] = {"off", "auto", "on"};
+static const EdgeFieldSpec kR1C1ArrItem = {0, EdgeT_I16, 0, 0, nullptr};
+static const EdgeFieldSpec kR1C1ObjFields[] = {{1, EdgeT_I32, 0, 0, "x"}, {2, EdgeT_Str, 0, 16, "label"}};
+static const EdgeFieldDetail kDetails[] = {
+    {&kR1C1Fields[16], kR1C1EValues, 3, {nullptr, 0, 0}, nullptr},
+    {&kR1C1Fields[17], nullptr, 0, {nullptr, 0, 0}, &kR1C1ArrItem},
+    {&kR1C1Fields[18], nullptr, 0, {kR1C1ObjFields, 2, 0}, nullptr},
+};
 }  // namespace detail
 
-constexpr EdgeProfileRef kProfile{901u, 1u, {0xf5, 0x7b, 0x1e, 0x6e, 0x36, 0x91, 0x4e, 0xe9}, detail::kResources, 2};
+constexpr EdgeProfileRef kProfile{901u, 1u, {0xf5, 0x7b, 0x1e, 0x6e, 0x36, 0x91, 0x4e, 0xe9}, detail::kResources, 2,
+                                  detail::kDetails, 3};
 
 // Numbering (the same in dynamic mode, where the document declares relay1 then types, echo, mixed, big in order).
 constexpr uint8_t kRelay1 = 0, kSetRelay = 1, kButtonPressed = 1;
