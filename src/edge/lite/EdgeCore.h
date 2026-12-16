@@ -1071,6 +1071,7 @@ inline void EdgeClient::onCommand(const uint8_t* b, size_t n) {
   if (as) {  // a profile's required fields must be there (spec 2.3): refused invalid_args, not executed
     for (uint8_t i = 0; i < as->count; ++i)
       if ((as->fields[i].flags & kEdgeFieldRequired) && !a.has(as->fields[i].n)) return refuse(seq, 28);
+    if (!edgecodec::enumsKnown(args, argsLen, *as)) return refuse(seq, 28);
   } else if (c->schema && _missing(c->schema, a)) {
     return refuse(seq, 28);
   }
@@ -1079,7 +1080,7 @@ inline void EdgeClient::onCommand(const uint8_t* b, size_t n) {
   if (flags & 2) c->latestSeq = seq;
   uint8_t out[EDGE_LITE_TX / 2];
   const EdgeValueSpec* rs = resultSpec(res, cmd);
-  int len = ok ? r.write(rs, _profile, true, out, sizeof(out)) : 0;
+  int len = ok ? r.write(rs, true, out, sizeof(out)) : 0;
   // A result too large for the handler's buffer or a frame is answered without it, result_truncated (spec 3.5.4).
   bool truncated = len == -2 || (len > 0 && (size_t)len > EDGE_LITE_TX - 3 - 7);
   if (truncated) len = 0;
@@ -1143,7 +1144,9 @@ inline void EdgeClient::onEventAck(const uint8_t* b, size_t n) {
 inline void EdgeClient::onDesiredFrame(const uint8_t* b, size_t n) {
   if (n < 1 || b[0] >= EDGE_LITE_MAX_RESOURCES || !_res[b[0]].desired) return;
   uint8_t res = b[0];
-  EdgeArgs desired(b + 1, n - 1, stateSpec(res), _profile);
+  const EdgeValueSpec* desiredSpec = stateSpec(res);
+  EdgeArgs desired(b + 1, n - 1, desiredSpec, _profile);
+  if (desiredSpec && !edgecodec::enumsKnown(b + 1, n - 1, *desiredSpec)) return logCode(1, 10, res);  // invalid_state: ignored
   EdgeResult st;
   bool ok = _res[res].desired(desired, st) && !st.failure();
   if (!st.empty()) report(res, st);
@@ -1342,7 +1345,7 @@ inline EdgeEmit EdgeClient::emit(uint8_t res, uint8_t ev, const EdgeFieldsBase& 
   if (!_boot) return setError(15), EdgeEmit(EdgeEmit::NotAccepted);  // not_ready: before begin()
   if (_welcomed && !accepted(res)) return setError(30), EdgeEmit(EdgeEmit::NotAccepted);
   uint8_t buf[EDGE_LITE_RECORD_BYTES + 1];
-  int len = payload.write(eventSpec(res, ev), _profile, false, buf, sizeof(buf));
+  int len = payload.write(eventSpec(res, ev), false, buf, sizeof(buf));
   if (len == -1) return setError(9), EdgeEmit(EdgeEmit::NotAccepted);  // invalid_payload
   if (len < 0 || len > EDGE_LITE_RECORD_BYTES) return setError(11), EdgeEmit(EdgeEmit::RejectedSize);
   Rec* slot = nullptr;
@@ -1468,7 +1471,7 @@ inline void EdgeClient::flushRecords(uint32_t now) {
 inline bool EdgeClient::report(uint8_t res, const EdgeFieldsBase& state) {
   if (res >= EDGE_LITE_MAX_RESOURCES) return false;
   uint8_t buf[EDGE_LITE_STATE_BYTES];
-  return setState(res, buf, state.write(stateSpec(res), _profile, false, buf, sizeof(buf)));
+  return setState(res, buf, state.write(stateSpec(res), false, buf, sizeof(buf)));
 }
 
 inline bool EdgeClient::setState(uint8_t res, const uint8_t* state, int len) {

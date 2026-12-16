@@ -15,6 +15,7 @@
 #include <AgentRuntimeEdge.h>
 
 #ifndef WIFI_SSID
+// Your Wi-Fi's name and password (2.4 GHz). Wokwi-GUEST is the network of the Wokwi simulator.
 #define WIFI_SSID "Wokwi-GUEST"
 #define WIFI_PASS ""
 #endif
@@ -32,6 +33,14 @@ const int RELAY_PIN = 15, BUTTON_PIN = 14;
 const int RELAY_PIN = 26, BUTTON_PIN = 4;
 #endif
 
+unsigned freeMemory() {
+#if defined(ARDUINO_ARCH_RP2040)
+  return rp2040.getFreeHeap();
+#else
+  return ESP.getFreeHeap();
+#endif
+}
+
 AgentRuntimeEdge edge;
 EdgeResource* relay;
 bool relayOn = false, reportedOn = true;
@@ -48,7 +57,9 @@ void setup() {
   pinMode(RELAY_PIN, OUTPUT);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.println("joining Wi-Fi " WIFI_SSID);
   while (WiFi.status() != WL_CONNECTED) delay(100);
+  Serial.println("Wi-Fi connected");
 
   relay = &edge.device("relay1", "Living room switch");
   relay->command("set_relay",
@@ -57,7 +68,10 @@ void setup() {
   relay->event("button_pressed", R"({"type":"object","properties":{"count":{"type":"integer"}}})");
   relay->state(R"({"type":"object","properties":{"relay":{"type":"boolean"}}})");
   edge.setFirmwareVersion("relay-button-1.0");
-  edge.onStatus([](EdgeStatus s, const char* detail) { Serial.printf("edge: %s %s\n", edgeStatusName(s), detail); });
+  // "edge: ready" means the device is online. Other states say why not, for example "edge: unauthorized 401": wrong key.
+  edge.onStatus([](EdgeStatus s, const char* detail) {
+    Serial.printf("edge: %s %s (free memory %u)\n", edgeStatusName(s), detail, freeMemory());
+  });
 #ifdef EDGE_TEST_SERVER
   edge.transport().useTls(false);
   edge.begin("are_ep_conformance_localtest", EDGE_TEST_SERVER, 8787);

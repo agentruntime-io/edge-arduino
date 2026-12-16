@@ -79,9 +79,10 @@ inline const EdgeFieldSpec* fieldByNumber(const EdgeValueSpec* spec, uint8_t n) 
     if (spec->fields[i].n == n) return &spec->fields[i];
   return nullptr;
 }
+// The full build only: see EDGE_PROFILE_DETAILS.
 inline const EdgeFieldDetail* detailOf(const EdgeProfileRef* p, const EdgeFieldSpec* f) {
   if (!p || !f) return nullptr;
-  for (uint8_t i = 0; i < p->detailCount; ++i)
+  for (uint16_t i = 0; i < p->detailCount; ++i)
     if (p->details[i].field == f) return &p->details[i];
   return nullptr;
 }

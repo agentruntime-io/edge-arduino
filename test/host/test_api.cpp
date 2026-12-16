@@ -41,7 +41,7 @@ static const EdgeFieldSpec kSetArgs[] = {{1, EdgeT_Bool, kEdgeFieldRequired, 0, 
 static const EdgeFieldSpec kSetResult[] = {{1, EdgeT_Bool, 0, 0, "on"}, {2, EdgeT_U8, 0, 0, "level"}};
 static const EdgeFieldSpec kNested[] = {{1, EdgeT_Object, 0, 0, "cfg"},
                                         {2, EdgeT_Array, 0, 0, "levels"},
-                                        {3, EdgeT_Enum, 0, 0, "mode"},
+                                        {3, EdgeT_Enum, 0, 3, "mode"},
                                         {4, EdgeT_Array, 0, 0, "points"}};
 static const EdgeFieldSpec kCfg[] = {{1, EdgeT_I32, 0, 0, "x"}, {2, EdgeT_Str, 0, 16, "label"}};
 static const EdgeFieldSpec kLevel = {0, EdgeT_I16, 0, 0, nullptr};
@@ -144,7 +144,7 @@ struct Wire {
       else f.set(n, (long long)a.getInt(n));
     }
     uint8_t out[256];
-    int len = f.write(&to, nullptr, false, out, sizeof out);
+    int len = f.write(&to, false, out, sizeof out);
     if (len == 0 && !to.fixed) return "\xa0";  // nothing set
     return std::string((char*)out, len > 0 ? (size_t)len : 0);
   }
@@ -233,12 +233,19 @@ static bool setPin(void* ctx, const EdgeArgs& args, EdgeResult& result) {
   if (args.has("level")) result.set("level", (int)args.getInt("level"));
   return true;
 }
+static bool g_profile = false;
 static bool nested(const EdgeArgs& args, EdgeResult& result) {
   ++g_runs;
   EdgeArgs cfg = args.object("cfg");
   EdgeFields<64> out;
-  out.set("x", (long long)cfg.getInt("x") + 1);
-  out.set("label", cfg.getString("label"));
+  if (g_profile) {  // inside an object, a profile's fields go by number in both builds
+    CHECK(!cfg.has("x") && cfg.getInt("x", 77) == 77 && cfg.getString("label").p == nullptr);
+    out.set(1, (long long)cfg.getInt(1) + 1);
+    out.set(2, cfg.getString(2));
+  } else {
+    out.set("x", (long long)cfg.getInt("x") + 1);
+    out.set("label", cfg.getString("label"));
+  }
   result.set("cfg", out);
   EdgeArray levels = args.array("levels");
   EdgeList<64> doubled;
@@ -258,6 +265,7 @@ struct Rig {
   explicit Rig(bool withProfile, bool declare = true) : wire{t, withProfile}, profile(withProfile) {
     g_status.clear();
     g_runs = 0;
+    g_profile = profile;
     g_pin.on = false;
     edge.onStatus([](EdgeStatus s, const char* detail) { g_status.push_back(std::string(edgeStatusName(s)) + ":" + detail); });
     edge.setFirmwareVersion("api-1.0");
@@ -367,10 +375,11 @@ TEST(objects_in_arrays_copies_and_enums) {
       res.setEnum("mode", 1);
       EdgeFields<32> p;
       p.set(1, 9);  // by number, as the generated header's constants
-      p.set("label", "b");
+      p.set(2, "b");
       EdgeList<96> points;
       points.add(p);
-      points.add(a.array("points").object(1).getInt("x") == 4 ? p : p);
+      CHECK(a.array("points").object(1).getInt(1) == 4);
+      points.add(p);
       res.set("points", points);
       res.set("cfg", a.object("cfg"));  // copied as received
       return true;

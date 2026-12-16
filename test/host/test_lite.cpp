@@ -187,7 +187,7 @@ TEST(typed_fixed_values_round_trip) {
   p.set(1, 21.5);
   p.set(3, -4);
   uint8_t out[32];
-  int n = p.write(&kEvents[1].fields, nullptr, false, out, sizeof(out));
+  int n = p.write(&kEvents[1].fields, false, out, sizeof(out));
   CHECK_HEX(std::string((char*)out, n), "0241ac0000fffc");  // the vector's payload: bitmap (delta), 21.5f, -4
   EdgeArgs a(out, (size_t)n, &kEvents[1].fields);
   CHECK(a.getFloat(1) == 21.5);
@@ -196,10 +196,10 @@ TEST(typed_fixed_values_round_trip) {
   EdgeFields<16> bad;
   bad.set(3, 70000);  // over int16
   bad.set(1, 1.0);
-  CHECK(bad.write(&kEvents[1].fields, nullptr, false, out, sizeof(out)) < 0);
+  CHECK(bad.write(&kEvents[1].fields, false, out, sizeof(out)) < 0);
   EdgeFields<16> missing;
   missing.set(3, 1);
-  CHECK(missing.write(&kEvents[1].fields, nullptr, false, out, sizeof(out)) < 0);  // celsius is required
+  CHECK(missing.write(&kEvents[1].fields, false, out, sizeof(out)) < 0);  // celsius is required
 }
 
 TEST(refusals_never_run_the_handler) {
@@ -376,7 +376,7 @@ TEST(received_values_pass_on_unchanged) {
   for (uint8_t n = 1; n <= 4; ++n) CHECK(r.set(n, a.value(n)));
   CHECK(!r.set(9, a.value(9)));
   uint8_t out[128];
-  int n = r.write(&kTypesCommands[0].result, nullptr, true, out, sizeof(out));
+  int n = r.write(&kTypesCommands[0].result, true, out, sizeof(out));
   CHECK(n > 0 && std::string((char*)out, (size_t)n) == args);
   // A value that is cut short is not passed on.
   EdgeArgs cut((const uint8_t*)"\xa1\x61k\x82\x01", 5);
@@ -387,10 +387,10 @@ TEST(received_values_pass_on_unchanged) {
   EdgeArgs fa(fixedArgs, 1, &kCommands[0].args);
   EdgeFields<32> fixedOut;
   CHECK(fa.getBool(1) && fixedOut.set(1, fa.value(1)));
-  CHECK(fixedOut.write(&kCommands[0].result, nullptr, false, out, sizeof(out)) >= 0);
+  CHECK(fixedOut.write(&kCommands[0].result, false, out, sizeof(out)) >= 0);
   EdgeFields<32> array;
   CHECK(array.set(1, a.value(2)));
-  CHECK(array.write(&kCommands[0].result, nullptr, false, out, sizeof(out)) == -1);
+  CHECK(array.write(&kCommands[0].result, false, out, sizeof(out)) == -1);
 }
 
 TEST(typed_echo_required_field_and_truncated_result) {

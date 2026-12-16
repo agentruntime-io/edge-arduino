@@ -195,6 +195,22 @@ relay->command("set", schema, "undoable", setPin, &relayPin);
 Both ways work in both builds. With a profile an enum is its index (`getEnum`, `setEnum`, and the constants in the
 header) and bytes are bytes; described in the sketch, an enum is its text and bytes are base64 text.
 
+With a profile, read and write the fields inside an object with the constants in the header, not with their names:
+
+```cpp
+namespace C = Heater::Boiler::Configure;                           // from the generated header
+EdgeArgs limits = args.object(C::Limits);
+int low = limits.getInt(C::LimitsFields::Low);                     // limits.getInt("low") finds nothing
+```
+
+If a later version of the profile adds a value to an enum, a board with the older header refuses a command that uses it
+(`invalid_args`), and the handler does not run. The exception is an enum inside an object with Lite: the handler gets
+the new number, so check it there. Include the library before the profile header; with Lite the header is then smaller.
+
+Profile headers downloaded before 0.5.0 lack the names of enum values and nested fields. Lite does not need them. The
+full build does: a profile with `enum`, `object` or `array` fields stops with `invalid_capabilities` and
+`profile_header_outdated` until you download the header again.
+
 ### Lite sizes
 
 Lite keeps everything in arrays of a fixed size. Change them with `#define`s before the `#include`
