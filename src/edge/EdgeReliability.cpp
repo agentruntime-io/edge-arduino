@@ -11,6 +11,7 @@
 #include <algorithm>
 
 #include "EdgeClient.h"
+#include "EdgeJsonValues.h"
 
 using namespace EdgeProtocol;
 
@@ -331,24 +332,27 @@ void EdgeClient::runResolver() {
     size_t slash = e.k.find('/');
     std::string res = e.k.substr(0, slash), cmd = slash == std::string::npos ? "" : e.k.substr(slash + 1);
     EdgeInterrupted in{e.id.c_str(), res.c_str(), cmd.c_str(), e.seq};
-    EdgeVerdict v = _onInterrupted(in);
-    if (v.kind == EdgeVerdict::Unknown) {
+    EdgeResult values;
+    EdgeVerdict v = _onInterrupted(in, values);
+    if (v != EdgeVerdict::Unknown && values.failure()) v = EdgeVerdict::Failed;
+    if (v == EdgeVerdict::Unknown) {
       _budgetMilli += 1000;  // nothing written
       continue;
     }
     JEntry n = e;
     n.st = 'v';
-    n.vs = v.kind == EdgeVerdict::Done ? 'd' : 'f';
+    n.vs = v == EdgeVerdict::Done ? 'd' : 'f';
     n.r.clear();
     n.rt = false;
-    if (v.kind == EdgeVerdict::Done && !v.result.empty()) {
-      if (v.result.size() > kJournalResultBytes) {
-        n.rt = true;
-      } else {
-        n.r = v.result;
-      }
+    n.e = v == EdgeVerdict::Done ? "" : values.failure() ? values.failure() : "failed";
+    if (v == EdgeVerdict::Done && (!values.empty() || values.overflow())) {
+      EdgeResource* r = find(res.c_str());
+      const EdgeResource::Command* c = r ? r->findCommand(cmd.c_str()) : nullptr;
+      JsonDocument doc;
+      if (valuesToJson(values, c && c->spec ? &c->spec->result : nullptr, _profile, true, doc) == 0) serializeJson(doc, n.r);
+      n.rt = n.r.empty() || n.r.size() > kJournalResultBytes;
+      if (n.rt) n.r.clear();
     }
-    n.e = v.kind == EdgeVerdict::Failed ? v.error.substr(0, 64) : "";
     if (writeJournal((uint8_t)i, n)) {
       e = n;
       storeOk();

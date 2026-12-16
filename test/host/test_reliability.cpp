@@ -13,6 +13,7 @@
 
 #include "FakeStore.h"
 #include "FakeTransport.h"
+#include "json_values.h"
 #include "edge/EdgeClient.h"
 
 static int g_failed = 0, g_checks = 0;
@@ -94,15 +95,15 @@ struct Dev {
     c.setJournalSlots(slots);
     c.setOutboxCapacity(ram, 4096, persistent);
     dev = &c.device("dev");
-    dev->command("pulse", R"({"type":"object"})", "final", [this](JsonObject, JsonObject result) {
+    dev->command("pulse", R"({"type":"object"})", "final", [this](const EdgeArgs&, EdgeResult& result) {
       ++*runs;
       if (during) during();
-      result["n"] = *runs;
+      result.set("n", *runs);
       return true;
     });
-    dev->command("set", R"({"type":"object"})", "undoable", [this](JsonObject args, JsonObject result) {
+    dev->command("set", R"({"type":"object"})", "undoable", [this](const EdgeArgs& args, EdgeResult& result) {
       ++*runs;
-      result["level"] = args["level"];
+      result.set("level", (long long)args.getInt("level"));
       return true;
     }, nullptr, [] {
       EdgeCommandOptions o;
@@ -429,9 +430,10 @@ TEST(resolver_turns_an_interrupted_entry_into_a_verdict) {
   std::vector<std::string> asked;
   {
     Dev d(&store);
-    d.c.onInterrupted([&](const EdgeInterrupted& in) {
+    d.c.onInterrupted([&](const EdgeInterrupted& in, EdgeResult& result) {
       asked.push_back(std::string(in.id) + " " + in.resource + "/" + in.command);
-      return EdgeVerdict::done(R"({"pulses":1})");
+      result.set("pulses", 1);
+      return EdgeVerdict::Done;
     });
     d.up(1, 1, R"(,"recheck":[)" + recheck("c7", 7, 1, 1) + "]");
     auto oc = d.sentOf("outcome");
@@ -441,9 +443,9 @@ TEST(resolver_turns_an_interrupted_entry_into_a_verdict) {
   CHECK_EQ(asked.empty() ? std::string() : asked[0], std::string("c7 dev/pulse"));
   // The verdict is journaled: the next boot answers it without asking again.
   Dev d2(&store);
-  d2.c.onInterrupted([&](const EdgeInterrupted&) {
+  d2.c.onInterrupted([&](const EdgeInterrupted&, EdgeResult&) {
     asked.push_back("again");
-    return EdgeVerdict::unknown();
+    return EdgeVerdict::Unknown;
   });
   d2.up(2, 1, R"(,"recheck":[)" + recheck("c7", 7, 1, 2) + "]");
   auto oc = d2.sentOf("outcome");
@@ -635,13 +637,13 @@ TEST(size_storage_failure_rate_and_not_accepted_outcomes) {
   FakeStore store;
   store.file = true;
   Dev d(&store);
-  JsonDocument big;
-  big["x"] = std::string(300, 'x');
-  CHECK(d.dev->emit("door", big.as<JsonVariantConst>()) == EdgeEmit::RejectedSize);
-  CHECK(d.dev->emit("alarm", big.as<JsonVariantConst>()) == EdgeEmit::BufferedVolatile);  // fallback ram
-  JsonDocument huge;
-  huge["x"] = std::string(2000, 'x');
-  CHECK(d.dev->emit("tick", huge.as<JsonVariantConst>()) == EdgeEmit::RejectedSize);  // over 1 KB while offline
+  EdgeFields<400> big;
+  big.set("x", std::string(300, 'x').c_str());
+  CHECK(d.dev->emit("door", big) == EdgeEmit::RejectedSize);
+  CHECK(d.dev->emit("alarm", big) == EdgeEmit::BufferedVolatile);  // fallback ram
+  EdgeFields<2100> huge;
+  huge.set("x", std::string(2000, 'x').c_str());
+  CHECK(d.dev->emit("tick", huge) == EdgeEmit::RejectedSize);  // over 1 KB while offline
   store.failAll = true;
   CHECK(d.dev->emit("door") == EdgeEmit::StorageFailed);
   CHECK(d.dev->emit("alarm") == EdgeEmit::BufferedVolatile);
@@ -753,10 +755,10 @@ TEST(replay_then_live_records_rates_and_flags) {
 TEST(history_state_records_every_change_in_order) {
   FakeStore store;
   Dev d(&store);
-  d.hist->reportJson(R"({"level":1})");
-  d.hist->reportJson(R"({"level":2})");
-  d.hist->reportJson(R"({"level":2})");  // unchanged: no record
-  d.hist->reportJson(R"({"level":1})");
+  d.hist->report(JsonFields(R"({"level":1})"));
+  d.hist->report(JsonFields(R"({"level":2})"));
+  d.hist->report(JsonFields(R"({"level":2})"));  // unchanged: no record
+  d.hist->report(JsonFields(R"({"level":1})"));
   d.up();
   auto st = d.sentOf("state");
   CHECK_EQ(st.size(), (size_t)3);
@@ -873,7 +875,7 @@ TEST(capability_document_carries_delivery_and_durability) {
   CHECK_EQ(d.c.validate(), std::string(""));
   FakeTransport t;
   EdgeClient c(t);
-  auto ok = [](JsonObject, JsonObject) { return true; };
+  auto ok = [](const EdgeArgs&, EdgeResult&) { return true; };
   EdgeCommandOptions loose;
   loose.delivery = "confirmed";
   loose.tracking = "volatile";  // looser than the preset

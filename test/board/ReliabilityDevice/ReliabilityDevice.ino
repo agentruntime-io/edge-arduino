@@ -16,6 +16,9 @@
 #endif
 #include <LittleFS.h>
 #include <AgentRuntimeEdge.h>
+#include <edge/EdgeJsonValues.h>
+
+#include <map>
 
 #ifndef EDGE_TEST_HOOKS
 #error "build with -DEDGE_TEST_HOOKS (see the top of this file)"
@@ -131,98 +134,103 @@ void setup() {
   EdgeCommandOptions confirmed;
   confirmed.delivery = "confirmed";
   rel->command("pulse", R"({"type":"object","properties":{"fault":{"type":"string"},"level":{}}})", "final",
-               [](JsonObject, JsonObject result) {
+               [](const EdgeArgs&, EdgeResult& result) {
                  st.add("began", currentId.c_str());
                  st.bump("pulse");
                  st.add("did", currentId.c_str());
-                 result["pulses"] = st.count("pulse");
+                 result.set("pulses", st.count("pulse"));
                  return true;
                },
                "Counts one execution", confirmed);
-  rel->command("count", R"({"type":"object"})", "read_only", [](JsonObject, JsonObject result) {
-    result["pulse"] = st.count("pulse");
-    result["slow"] = st.count("slow");
-    result["level"] = st.count("level");
+  rel->command("count", R"({"type":"object"})", "read_only", [](const EdgeArgs&, EdgeResult& result) {
+    result.set("pulse", st.count("pulse"));
+    result.set("slow", st.count("slow"));
+    result.set("level", st.count("level"));
     return true;
   });
   rel->command("slow", R"({"type":"object","properties":{"ms":{"type":"integer"}}})", "undoable",
-               [](JsonObject args, JsonObject result) {
-                 int ms = args["ms"] | 0;
+               [](const EdgeArgs& args, EdgeResult& result) {
+                 int ms = (int)args.getInt("ms");
                  delay(ms);
                  st.bump("slow");
-                 result["slept_ms"] = ms;
+                 result.set("slept_ms", ms);
                  return true;
                });
   EdgeCommandOptions desired;
   desired.delivery = "desired_state";
   rel->command("level", R"({"type":"object","properties":{"level":{"type":"integer"}}})", "undoable",
-               [](JsonObject args, JsonObject result) {
+               [](const EdgeArgs& args, EdgeResult& result) {
                  st.bump("level");
-                 result["level"] = args["level"];
+                 result.set("level", (long long)args.getInt("level"));
                  return true;
                },
                nullptr, desired);
   rel->command("emit_test",
                R"({"type":"object","properties":{"event":{"type":"string"},"n":{"type":"integer"},"bytes":{"type":"integer"},"pump":{"type":"boolean"}},"required":["event"]})",
-               "undoable", [](JsonObject args, JsonObject result) {
-                 std::string ev = args["event"] | "";
-                 int n = args["n"] | 1;
-                 int bytes = args["bytes"] | 0;
-                 bool pump = args["pump"] | false;
-                 JsonObject outcomes = result["outcomes"].to<JsonObject>();
+               "undoable", [](const EdgeArgs& args, EdgeResult& result) {
+                 char ev[32];
+                 args.getString("event").copy(ev, sizeof ev);
+                 int n = (int)args.getInt("n", 1);
+                 int bytes = (int)args.getInt("bytes");
+                 bool pump = args.getBool("pump");
+                 std::map<const char*, int> counts;  // by EdgeEmit::name(), a literal
                  for (int i = 0; i < n; ++i) {
-                   JsonDocument p;
-                   p["i"] = i;
-                   if (bytes > 0) p["pad"] = std::string((size_t)bytes, 'x');
-                   EdgeEmit e = rel->emit(ev.c_str(), p.as<JsonVariantConst>());
-                   outcomes[e.name()] = (outcomes[e.name()] | 0) + 1;
+                   EdgeResult p;  // grows with the payload
+                   p.set("i", i);
+                   if (bytes > 0) p.set("pad", std::string((size_t)bytes, 'x').c_str());
+                   ++counts[rel->emit(ev, p).name()];
                    if (pump) {
                      edge.loop();
                      delay(2);
                    }
                  }
+                 EdgeFields<256> outcomes;
+                 for (auto& kv : counts) outcomes.set(kv.first, kv.second);
+                 result.set("outcomes", outcomes);
                  return true;
                });
-  rel->command("status", R"({"type":"object"})", "read_only", [](JsonObject, JsonObject result) {
+  rel->command("status", R"({"type":"object"})", "read_only", [](const EdgeArgs&, EdgeResult& result) {
+    // The health document as a nested value.
     JsonDocument h;
     deserializeJson(h, edge.storageHealthJson());
-    result["storage"] = h;
-    result["boot"] = edge.boot();
-    result["generation"] = edge.generation();
-    result["outbox_ram"] = (unsigned)edge.outboxRam();
-    result["outbox_persistent"] = (unsigned)edge.outboxPersistent();
-    result["budget_left"] = edge.budgetLeft();
-    result["journal_id"] = edge.journalId();
+    result.set("storage", EdgeArgs(edgecodec::Map(h, nullptr, nullptr, nullptr)));
+    result.set("boot", edge.boot());
+    result.set("generation", edge.generation());
+    result.set("outbox_ram", (unsigned)edge.outboxRam());
+    result.set("outbox_persistent", (unsigned)edge.outboxPersistent());
+    result.set("budget_left", edge.budgetLeft());
+    result.set("journal_id", edge.journalId());
     return true;
   });
   rel->command("store_fault", R"({"type":"object","properties":{"fail":{"type":"boolean"}}})", "undoable",
-               [](JsonObject args, JsonObject result) {
-                 store.failWrites = args["fail"] | false;
-                 result["fail"] = store.failWrites;
+               [](const EdgeArgs& args, EdgeResult& result) {
+                 store.failWrites = args.getBool("fail");
+                 result.set("fail", store.failWrites);
                  return true;
                });
   rel->command("gen", R"({"type":"object","properties":{"tick_ms":{"type":"integer"},"door_ms":{"type":"integer"}}})",
-               "undoable", [](JsonObject args, JsonObject result) {
-                 tickMs = args["tick_ms"] | 0;
-                 doorMs = args["door_ms"] | 0;
+               "undoable", [](const EdgeArgs& args, EdgeResult& result) {
+                 tickMs = (uint32_t)args.getUint("tick_ms");
+                 doorMs = (uint32_t)args.getUint("door_ms");
                  lastTick = lastDoor = millis();
-                 result["tick_ms"] = tickMs;
-                 result["door_ms"] = doorMs;
+                 result.set("tick_ms", tickMs);
+                 result.set("door_ms", doorMs);
                  return true;
                });
-  rel->command("restart", R"({"type":"object"})", "undoable", [](JsonObject, JsonObject) {
+  rel->command("restart", R"({"type":"object"})", "undoable", [](const EdgeArgs&, EdgeResult&) {
     restartAfter = 3;
     return true;
   });
-  rel->command("factory_reset", R"({"type":"object"})", "final", [](JsonObject, JsonObject) {
+  rel->command("factory_reset", R"({"type":"object"})", "final", [](const EdgeArgs&, EdgeResult&) {
     restartAfter = 4;  // the store is wiped after the ack has gone out
     return true;
   });
   rel->command("resolver", R"({"type":"object","properties":{"mode":{"type":"string"}}})", "undoable",
-               [](JsonObject args, JsonObject result) {
-                 st.d["resolver"] = args["mode"] | "off";
+               [](const EdgeArgs& args, EdgeResult& result) {
+                 char mode[16];
+                 st.d["resolver"] = args.has("mode") ? args.getString("mode").copy(mode, sizeof mode) : "off";
                  st.save();
-                 result["mode"] = st.d["resolver"];
+                 result.set("mode", st.d["resolver"].as<const char*>());
                  return true;
                });
   EdgeEventOptions persist;
@@ -236,10 +244,10 @@ void setup() {
   rel->event("alarm", nullptr, nullptr, alarm);
 
   if (String(st.d["resolver"] | "off") == "counter") {
-    edge.onInterrupted([](const EdgeInterrupted& in) {
-      if (st.has("did", in.id)) return EdgeVerdict::done(R"({"resolved_by":"counter"})");
-      if (st.has("began", in.id)) return EdgeVerdict::failed("partial");
-      return EdgeVerdict::failed("not_started");
+    edge.onInterrupted([](const EdgeInterrupted& in, EdgeResult& result) {
+      if (st.has("did", in.id)) return result.set("resolved_by", "counter"), EdgeVerdict::Done;
+      result.fail(st.has("began", in.id) ? "partial" : "not_started");
+      return EdgeVerdict::Failed;
     });
   }
   // Fault points 3-7 of journal-tracked commands (reliability spec 12.1): crash = restart the board at once.

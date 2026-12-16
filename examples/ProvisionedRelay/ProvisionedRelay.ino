@@ -45,10 +45,10 @@ void setup() {
   relay = &edge.device("relay1", "Relay");
   relay->command("set_relay",
                  R"({"type":"object","properties":{"on":{"type":"boolean"}},"required":["on"],"additionalProperties":false})",
-                 "undoable", [](JsonObject args, JsonObject result) {
-                   relayOn = args["on"];
+                 "undoable", [](const EdgeArgs& args, EdgeResult& result) {
+                   relayOn = args.getBool("on");
                    digitalWrite(RELAY_PIN, relayOn ? HIGH : LOW);
-                   result["relay"] = relayOn;
+                   result.set("relay", relayOn);
                    return true;
                  });
   relay->state(R"({"type":"object","properties":{"relay":{"type":"boolean"}}})");
@@ -57,8 +57,8 @@ void setup() {
 void loop() {
   edge.loop();
   if (reportedOn != relayOn) {
-    JsonDocument s;
-    s["relay"] = relayOn;
-    if (relay->report(s)) reportedOn = relayOn;
+    EdgeFields<24> state;
+    state.set("relay", relayOn);
+    if (relay->report(state)) reportedOn = relayOn;
   }
 }

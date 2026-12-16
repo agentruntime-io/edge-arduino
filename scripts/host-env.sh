@@ -1,5 +1,6 @@
 # Shared settings for the host builds (sourced by the run-*.sh scripts).
 # Finds a C++17 compiler and ArduinoJson 7 (fetches it into build/third_party when it is not installed).
+: "${ROOT:?set ROOT to the repository folder before sourcing host-env.sh}"
 ARDUINOJSON_VERSION="v7.4.3"
 
 if [ -z "${CXX:-}" ]; then
