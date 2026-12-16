@@ -48,10 +48,11 @@ struct Map {
   const EdgeValueSpec* spec = nullptr;
   const EdgeProfileRef* profile = nullptr;
   ByteStore* bytes = nullptr;
+  bool nested = false;  // an object inside a profile's value: its fields go by number, as in Lite
 
   Map() {}
-  Map(JsonVariantConst x, const EdgeValueSpec* s, const EdgeProfileRef* p, ByteStore* b)
-      : v(x), spec(s), profile(p), bytes(b) {}
+  Map(JsonVariantConst x, const EdgeValueSpec* s, const EdgeProfileRef* p, ByteStore* b, bool inside = false)
+      : v(x), spec(s), profile(p), bytes(b), nested(inside) {}
   Value self() const { return Value(v, nullptr, profile, bytes); }
   Value find(uint8_t number, const char* name) const;
 };

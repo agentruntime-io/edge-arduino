@@ -36,6 +36,14 @@ const int RELAY_PIN = 15, BUTTON_PIN = 14;
 const int RELAY_PIN = 26, BUTTON_PIN = 4;
 #endif
 
+unsigned freeMemory() {
+#if defined(ARDUINO_ARCH_RP2040)
+  return rp2040.getFreeHeap();
+#else
+  return ESP.getFreeHeap();
+#endif
+}
+
 namespace P = RelayButton::Relay1;
 AgentRuntimeEdge edge;
 bool relayOn = false, reportedOn = true;
@@ -52,12 +60,17 @@ void setup() {
   pinMode(RELAY_PIN, OUTPUT);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.println("joining Wi-Fi " WIFI_SSID);
   while (WiFi.status() != WL_CONNECTED) delay(100);
+  Serial.println("Wi-Fi connected");
 
   edge.useProfile(RelayButton::kProfile);
   edge.onCommand(P::index, P::SetRelay::id, setRelay);
   edge.setFirmwareVersion("profile-relay-button-1.0");
-  edge.onStatus([](EdgeStatus s, const char* detail) { Serial.printf("edge: %s %s\n", edgeStatusName(s), detail); });
+  // "edge: ready" means the device is online. Other states say why not, for example "edge: unauthorized 401": wrong key.
+  edge.onStatus([](EdgeStatus s, const char* detail) {
+    Serial.printf("edge: %s %s (free memory %u)\n", edgeStatusName(s), detail, freeMemory());
+  });
 #ifdef EDGE_TEST_SERVER
   edge.transport().useTls(false);
   edge.begin("are_ep_conformance_localtest", EDGE_TEST_SERVER, 8787);

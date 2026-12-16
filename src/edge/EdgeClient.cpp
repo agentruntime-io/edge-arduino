@@ -609,7 +609,10 @@ void EdgeClient::useProfile(const EdgeProfileRef& p) {
     }
   }
   _profile = &p;
-  if (!enableProfileValues(p)) _declError = "profile_header_outdated";
+  if (!enableProfileValues(p)) {
+    // Not a compile error: the header's tables are not constant expressions, and an old header looks like a new one.
+    _declError = "profile_header_outdated: download the profile's Arduino header again";
+  }
 }
 
 EdgeResource* EdgeClient::byIndex(uint8_t resource) const {

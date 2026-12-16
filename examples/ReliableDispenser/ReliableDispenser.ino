@@ -36,9 +36,14 @@ void setup() {
   pinMode(MOTOR_PIN, OUTPUT);
   pinMode(DOOR_PIN, INPUT_PULLUP);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.println("joining Wi-Fi " WIFI_SSID);
   while (WiFi.status() != WL_CONNECTED) delay(100);
+  Serial.println("Wi-Fi connected");
 
   edge.setLogger([](const char* line) { Serial.println(line); });
+  edge.onStatus([](EdgeStatus s, const char* detail) {
+    Serial.printf("edge: %s %s (free memory %u)\n", edgeStatusName(s), detail, (unsigned)ESP.getFreeHeap());
+  });
   edge.setFirmwareVersion("reliable-dispenser-1.0");
   // The journal and the persistent outbox use NVS by default. For more slots and a larger flash write budget, mount
   // LittleFS and call edge.useFileStore(LittleFS) here.

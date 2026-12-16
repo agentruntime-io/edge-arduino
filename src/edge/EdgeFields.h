@@ -323,7 +323,7 @@ class EdgeFieldsBase : public EdgeValuesBase {
   // Library use: writes the values for spec (null: a device described in the sketch, text keys). mixed: names the
   // spec does not have become text keys (results). Returns the length; -1 when a value does not fit its field; -2 when
   // the values do not fit: out is too small, or a set() did not fit this buffer (overflow()).
-  int write(const EdgeValueSpec* spec, const EdgeProfileRef* profile, bool mixed, uint8_t* out, size_t cap) const;
+  int write(const EdgeValueSpec* spec, bool mixed, uint8_t* out, size_t cap) const;
 #endif
 
  protected:
@@ -347,17 +347,23 @@ class EdgeFieldsBase : public EdgeValuesBase {
   }
 
   // How a map's keys are written: by the spec (SpecOrName: names it does not have stay names), as numbers only (an
-  // object whose fields the profile header does not list), or as names only (no profile, or a field of type any).
+  // object inside a profile's value), or as names only (no profile, or a field of type any).
   enum class Keys : uint8_t { Spec, SpecOrName, Number, Name };
-  static bool inRange(const Entry& e, const EdgeFieldSpec* f, const EdgeProfileRef* profile);
+  static bool inRange(const Entry& e, const EdgeFieldSpec* f);
+  // An enum's index is below `count`, the number of values in the profile header (0: not known).
+  static bool knownEnum(const Entry& e, uint8_t count) {
+    uint64_t u = 0;
+    if (count && (e.tag == 'i' || e.tag == 'u')) memcpy(&u, e.v, 8);
+    return !count || ((e.tag == 'i' || e.tag == 'u') && u < count);
+  }
   static const EdgeFieldSpec* fieldOf(const EdgeValueSpec* spec, const Entry& e) {
     return e.name ? edgecodec::fieldByName(spec, e.name, strlen(e.name)) : edgecodec::fieldByNumber(spec, e.n);
   }
 #if !defined(EDGE_API_FULL)
-  static bool writeMap(edgecodec::CborWriter& w, const uint8_t* b, size_t len, const EdgeValueSpec* spec, Keys keys,
-                       const EdgeProfileRef* profile);
-  static bool writeItem(edgecodec::CborWriter& w, const Entry& e, const EdgeFieldSpec* f, const EdgeProfileRef* profile);
-  static int writeFixed(edgecodec::CborWriter& w, const Entry& e, const EdgeFieldSpec& f, const EdgeProfileRef* profile);
+  static bool writeMap(edgecodec::CborWriter& w, const uint8_t* b, size_t len, const EdgeValueSpec* spec, Keys keys);
+  // inner: how the objects inside a value without a spec are written.
+  static bool writeItem(edgecodec::CborWriter& w, const Entry& e, const EdgeFieldSpec* f, Keys inner);
+  static int writeFixed(edgecodec::CborWriter& w, const Entry& e, const EdgeFieldSpec& f);
 #endif
 };
 
@@ -399,7 +405,7 @@ typedef EdgeFields<EDGE_LITE_RESULT_BYTES> EdgeResult;
 // --- writing the values ---
 
 // The entry's value fits the field's type.
-inline bool EdgeFieldsBase::inRange(const Entry& e, const EdgeFieldSpec* f, const EdgeProfileRef* profile) {
+inline bool EdgeFieldsBase::inRange(const Entry& e, const EdgeFieldSpec* f) {
   using namespace edgecodec;
   uint8_t type = f ? f->type : 0;
   uint32_t types = kFloatTypes;  // d
@@ -418,17 +424,16 @@ inline bool EdgeFieldsBase::inRange(const Entry& e, const EdgeFieldSpec* f, cons
   uint64_t u;
   memcpy(&u, e.v, 8);
   if (!fitsInt(type, u, e.tag == 'i' && (int64_t)u < 0)) return false;
-  const EdgeFieldDetail* d = type == EdgeT_Enum ? detailOf(profile, f) : nullptr;
-  return !d || u < d->valueCount;
+  return type != EdgeT_Enum || knownEnum(e, f->maxLen);
 }
 
 #if !defined(EDGE_API_FULL)  // the full build writes JSON: EdgeJsonValues.cpp
 
-inline bool EdgeFieldsBase::writeItem(edgecodec::CborWriter& w, const Entry& e, const EdgeFieldSpec* f,
-                                      const EdgeProfileRef* profile) {
+inline bool EdgeFieldsBase::writeItem(edgecodec::CborWriter& w, const Entry& e, const EdgeFieldSpec* f, Keys inner) {
   using namespace edgecodec;
-  if (!inRange(e, f, profile)) return false;
+  if (!inRange(e, f)) return false;
   uint8_t type = f ? f->type : 0;
+  if (f) inner = type == EdgeT_Any ? Keys::Name : Keys::Number;
   int64_t i;
   double d;
   switch (e.tag) {
@@ -457,20 +462,16 @@ inline bool EdgeFieldsBase::writeItem(edgecodec::CborWriter& w, const Entry& e, 
     case 'r':
       w.raw(e.v, e.len);
       return true;
-    case 'o': {
-      const EdgeFieldDetail* t = detailOf(profile, f);
-      return writeMap(w, e.v, e.len, t ? &t->fields : nullptr,
-                      t ? Keys::Spec : type == EdgeT_Object ? Keys::Number : Keys::Name, profile);
-    }
+    case 'o':
+      return writeMap(w, e.v, e.len, nullptr, inner);
     default: {  // 'a'
-      const EdgeFieldDetail* t = detailOf(profile, f);
       size_t count = 0, pos = 0;
       Entry x;
       while (entryAt(e.v, e.len, pos, x)) ++count;
       w.array(count);
       pos = 0;
       while (entryAt(e.v, e.len, pos, x))
-        if (!writeItem(w, x, t ? t->item : nullptr, profile)) return false;
+        if (!knownEnum(x, type == EdgeT_Array ? f->maxLen : 0) || !writeItem(w, x, nullptr, inner)) return false;
       return true;
     }
   }
@@ -480,7 +481,7 @@ inline bool EdgeFieldsBase::writeItem(edgecodec::CborWriter& w, const Entry& e, 
 }
 
 inline bool EdgeFieldsBase::writeMap(edgecodec::CborWriter& w, const uint8_t* b, size_t len, const EdgeValueSpec* spec,
-                                     Keys keys, const EdgeProfileRef* profile) {
+                                     Keys keys) {
   size_t count = 0, pos = 0;
   Entry e;
   while (entryAt(b, len, pos, e)) ++count;
@@ -497,16 +498,15 @@ inline bool EdgeFieldsBase::writeMap(edgecodec::CborWriter& w, const uint8_t* b,
     } else {
       return false;  // a field number without a profile, or a name the typed value does not have
     }
-    if (!writeItem(w, e, f, profile)) return false;
+    if (!writeItem(w, e, f, keys == Keys::Number ? keys : Keys::Name)) return false;
   }
   return true;
 }
 
 // 0 written, -1 the value does not fit the field's type, -2 it is too long for a fixed value.
-inline int EdgeFieldsBase::writeFixed(edgecodec::CborWriter& w, const Entry& e, const EdgeFieldSpec& f,
-                                      const EdgeProfileRef* profile) {
+inline int EdgeFieldsBase::writeFixed(edgecodec::CborWriter& w, const Entry& e, const EdgeFieldSpec& f) {
   using namespace edgecodec;
-  if (e.tag == 'r' || !inRange(e, &f, profile)) return -1;
+  if (e.tag == 'r' || !inRange(e, &f)) return -1;
   if (e.tag == 's' || e.tag == 'y') {
     if (e.len > 255) return -2;
     w.be(e.len, 1);
@@ -536,8 +536,7 @@ inline int EdgeFieldsBase::writeFixed(edgecodec::CborWriter& w, const Entry& e, 
   return 0;
 }
 
-inline int EdgeFieldsBase::write(const EdgeValueSpec* spec, const EdgeProfileRef* profile, bool mixed, uint8_t* out,
-                                 size_t cap) const {
+inline int EdgeFieldsBase::write(const EdgeValueSpec* spec, bool mixed, uint8_t* out, size_t cap) const {
   using namespace edgecodec;
   if (_over) return -2;  // a value did not fit the buffer: never send part of it
   size_t len = _failed ? 0 : _len, pos = 0;
@@ -561,14 +560,14 @@ inline int EdgeFieldsBase::write(const EdgeValueSpec* spec, const EdgeProfileRef
       if (!found && req) return -1;
       if (found) {
         if (!req) out[oi / 8] |= (uint8_t)(1 << (oi % 8));
-        if (int rc = writeFixed(w, e, f, profile)) return rc;
+        if (int rc = writeFixed(w, e, f)) return rc;
       }
       if (!req) ++oi;
     }
     return w.overflow() ? -2 : (int)w.length();
   }
   if (len == 0) return 0;
-  if (!writeMap(w, _b, len, spec, !spec ? Keys::Name : mixed ? Keys::SpecOrName : Keys::Spec, profile)) return -1;
+  if (!writeMap(w, _b, len, spec, !spec ? Keys::Name : mixed ? Keys::SpecOrName : Keys::Spec)) return -1;
   return w.overflow() ? -2 : (int)w.length();
 }
 

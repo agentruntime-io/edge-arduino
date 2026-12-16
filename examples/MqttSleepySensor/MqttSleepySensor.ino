@@ -24,11 +24,15 @@ float readCelsius() { return temperatureRead(); }  // the chip's own sensor; use
 void setup() {
   Serial.begin(115200);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.println("joining Wi-Fi " WIFI_SSID);
   while (WiFi.status() != WL_CONNECTED) delay(100);
+  Serial.println("Wi-Fi connected");
 
   edge.begin(EDGE_KEY);
   edge.setFirmwareVersion("mqtt-sleepy-sensor-1.0");
-  edge.onStatus([](EdgeStatus s, const char* d) { Serial.printf("edge: %s %s\n", edgeStatusName(s), d); });
+  edge.onStatus([](EdgeStatus s, const char* d) {
+    Serial.printf("edge: %s %s (free memory %u)\n", edgeStatusName(s), d, (unsigned)ESP.getFreeHeap());
+  });
   sensor = &edge.device("sensor1", "Garden thermometer");
   sensor->command("set_interval",
                   R"({"type":"object","properties":{"minutes":{"type":"integer","minimum":1,"maximum":1440}},"required":["minutes"]})",

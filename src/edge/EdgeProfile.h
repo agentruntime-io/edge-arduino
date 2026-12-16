@@ -38,7 +38,8 @@ enum EdgeFieldType : uint8_t {
 
 static const uint8_t kEdgeFieldRequired = 1;
 
-// One typed field: its number, type, flags (kEdgeFieldRequired), the largest string or bytes length, and its name.
+// One typed field: its number, type, flags (kEdgeFieldRequired), the largest string or bytes length (an enum or an
+// array of enums: how many values the enum has, 0 in headers generated before 0.5.0), and its name.
 struct EdgeFieldSpec {
   uint8_t n;
   uint8_t type;
@@ -78,8 +79,12 @@ struct EdgeResourceSpec {
 };
 
 // More about one enum, object or array field: the enum's value names in index order, the object's fields, or the type
-// of the array's items. Generated headers list one per such field (and per such array item); a profile without them
-// has no list.
+// of the array's items. Generated headers list one per such field (and per such array item) when EDGE_PROFILE_DETAILS is
+// defined: the full build needs the names for JSON. Lite sends numbers, never reads the list, and leaves it out of the
+// firmware (when the sketch includes the library before the profile header). A profile without such fields has no list.
+#if !defined(EDGE_API_LITE)
+#define EDGE_PROFILE_DETAILS 1
+#endif
 struct EdgeFieldDetail {
   const EdgeFieldSpec* field;
   const char* const* values;  // enum
@@ -96,5 +101,5 @@ struct EdgeProfileRef {
   const EdgeResourceSpec* resources = nullptr;
   uint8_t resourceCount = 0;
   const EdgeFieldDetail* details = nullptr;
-  uint8_t detailCount = 0;
+  uint16_t detailCount = 0;
 };

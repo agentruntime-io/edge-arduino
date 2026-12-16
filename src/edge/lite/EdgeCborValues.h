@@ -194,7 +194,6 @@ struct Map {
 struct List {
   const uint8_t* p = nullptr;
   size_t n = 0, count = 0;
-  const EdgeFieldSpec* item = nullptr;
   const EdgeProfileRef* profile = nullptr;
 
   size_t length() const { return count; }
@@ -215,7 +214,7 @@ struct List {
       if (!r.skip()) return v;
     size_t pos = r.pos();
     if (!r.next(v.item)) return v;
-    v.found = true, v.spec = item, v.at = p + pos, v.end = p + n;
+    v.found = true, v.at = p + pos, v.end = p + n;
     return v;
   }
 };
@@ -224,16 +223,36 @@ inline Map Value::map(const EdgeProfileRef* profile) const {
   const uint8_t* p;
   size_t n;
   if (!found || fixed || item.major != 5 || !raw(&p, &n)) return Map();
-  const EdgeFieldDetail* d = detailOf(profile, spec);
-  return Map(p, n, d ? &d->fields : nullptr, profile);
+  return Map(p, n, nullptr, profile);  // its keys are field numbers, or names in a value of type any
 }
 inline List Value::list(const EdgeProfileRef* profile) const {
   List l;
   if (!found || fixed || item.major != 4 || !raw(&l.p, &l.n)) return List();
   l.count = (size_t)item.arg;
   l.profile = profile;
-  if (const EdgeFieldDetail* d = detailOf(profile, spec)) l.item = d->item;
   return l;
+}
+
+// False when an enum, or an item of an array of enums, has a value the sketch's profile header does not know: the
+// platform has a newer version of the profile.
+inline bool enumsKnown(const uint8_t* p, size_t n, const EdgeValueSpec& spec) {
+  Map m(p, n, &spec, nullptr);
+  for (uint8_t i = 0; i < spec.count; ++i) {
+    const EdgeFieldSpec& f = spec.fields[i];
+    if (!f.maxLen || (f.type != EdgeT_Enum && f.type != EdgeT_Array)) continue;
+    Value v = m.find(f.n, nullptr);
+    if (!v.found) continue;
+    if (f.type == EdgeT_Enum) {
+      if ((v.fixed ? *v.at : v.item.arg) >= f.maxLen) return false;
+      continue;
+    }
+    CborReader r(v.at, (size_t)(v.end - v.at));
+    CborItem x;
+    if (!r.next(x) || x.major != 4) return false;
+    for (uint64_t k = x.arg; k; --k)
+      if (!r.next(x) || x.arg >= f.maxLen) return false;
+  }
+  return true;
 }
 
 }  // inline namespace EDGE_API_NS

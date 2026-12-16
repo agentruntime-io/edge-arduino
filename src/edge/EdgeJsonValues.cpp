@@ -125,7 +125,7 @@ EdgeStr Value::asBytes() const {
 }
 Map Value::map(const EdgeProfileRef*) const {
   const EdgeFieldDetail* d = detailOf(profile, spec);
-  return v.is<JsonObjectConst>() ? Map(v, d ? &d->fields : nullptr, profile, bytes) : Map();
+  return v.is<JsonObjectConst>() ? Map(v, d ? &d->fields : nullptr, profile, bytes, d != nullptr) : Map();
 }
 List Value::list(const EdgeProfileRef*) const {
   List l;
@@ -135,6 +135,7 @@ List Value::list(const EdgeProfileRef*) const {
   return l;
 }
 Value Map::find(uint8_t number, const char* name) const {
+  if (nested && name) return Value();
   const EdgeFieldSpec* f = !spec || !g_profile ? nullptr
                            : name              ? g_profile->byName(spec, name, strlen(name))
                                                : fieldByNumber(spec, number);
@@ -179,6 +180,7 @@ bool EdgeFieldsToJson::object(JsonObject out, const uint8_t* b, size_t len, cons
     const EdgeFieldSpec* f = !spec ? nullptr : e.name ? g_profile->byName(spec, e.name, strlen(e.name)) : fieldByNumber(spec, e.n);
     // Refused: a field number without a profile, or a name the typed value does not have.
     if (!f && (!e.name || (keys != Keys::Name && keys != Keys::SpecOrName))) return false;
+    if (e.name && keys == Keys::Number) return false;  // an object inside a profile's value: by number, as in Lite
     if (!value(out[JsonString(f ? f->name : e.name)].to<JsonVariant>(), e, f, profile)) return false;
   }
   return true;
@@ -219,7 +221,7 @@ bool EdgeFieldsToJson::value(JsonVariant out, const Entry& e, const EdgeFieldSpe
       out.set(serialized((const char*)e.v, e.len));
       return true;
     case 'o':
-      return object(out.to<JsonObject>(), e.v, e.len, d ? &d->fields : nullptr, d ? Keys::Spec : Keys::Name, profile);
+      return object(out.to<JsonObject>(), e.v, e.len, d ? &d->fields : nullptr, d ? Keys::Number : Keys::Name, profile);
     default: {  // 'a'
       JsonArray a = out.to<JsonArray>();
       size_t pos = 0;
@@ -233,7 +235,7 @@ bool EdgeFieldsToJson::value(JsonVariant out, const Entry& e, const EdgeFieldSpe
 // A field of the profile: its type and range, an enum by its text, and numbers in float fields.
 EdgeFieldsToJson::Wrote EdgeFieldsToJson::typed(JsonVariant out, const Entry& e, const EdgeFieldSpec* f,
                                                 const EdgeProfileRef* profile) {
-  if (!EdgeFieldsBase::inRange(e, f, profile)) return Wrote::No;
+  if (!EdgeFieldsBase::inRange(e, f)) return Wrote::No;
   if (e.tag != 'i' && e.tag != 'u' && e.tag != 'd') return Wrote::NotYet;
   uint64_t u;
   memcpy(&u, e.v, 8);
