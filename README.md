@@ -4,21 +4,18 @@ Connect a board to [AgentRuntime](https://agentruntime.io). Workflows and agents
 workflows, and its last reported state is kept. The board keeps one outbound TLS WebSocket to the platform: no
 tunnel, no broker, no inbound port.
 
-**Status:** 0.4.0 adds the **Lite build** (`AgentRuntimeEdgeLite.h`: the compact binary protocol, no ArduinoJson; see
-"Full or Lite") and moves the heartbeat to the board: the board sends the pings, the
-platform no longer does. It needs the platform release that ships with it; boards on 0.3.0 or older reconnect about
-every 90 seconds while idle on that platform, so update them (see "Upgrading from 0.3.x"). On ESP32, build the full
-build with the "Minimal SPIFFS" partition scheme; Lite fits the default partition. 0.3.0 added **ESP8266**
-(NodeMCU, Wemos D1 mini). Since 0.2.0 the library speaks **protocol version 2** (the Edge reliability release: a persistent command journal, an
-acknowledged event outbox, session epochs). `router.agentruntime.io` runs version 2 since 2026-12-12 and refuses
-0.1.x boards with `unsupported_version`, so update every board (see "Upgrading from 0.1.x"). Compiled for
-Arduino-ESP32 core 4.0.0 (ESP32), Arduino-Pico core 6.5.0 (Raspberry Pi Pico W, Pico 2 W) and ESP8266 Arduino core
-3.1.2 (NodeMCU, Wemos D1 mini). The protocol core
-passes its host tests, the ten checks of the conformance server and the reliability checks RC1-RC10 on the desktop,
-over WebSocket and MQTT, and the Lite build passes the same checks in the compact codec (except the journal check,
-which Lite does not have). Not run on a board or against `router.agentruntime.io` with 0.4.0. On ESP32, 0.2.0 ran against production in Espressif QEMU (Arduino-ESP32 core 3.3.12): it
-connected, a button event started a workflow, and the workflow's commands reached the board. Not yet run on physical
-hardware.
+**Status:** 0.5.0 gives the full build and the **Lite build** one sketch API: a sketch changes build by changing only
+its `#include` line (see "Full or Lite"). Sketches for 0.4.x need small changes (see "Upgrading from 0.4.x"); nothing
+changes on the wire, so boards on 0.4.0 keep working. Boards on 0.3.0 or older reconnect about every 90 seconds while
+idle, so update them (see "Upgrading from 0.3.x"), and the platform refuses 0.1.x boards with `unsupported_version`
+(see "Upgrading from 0.1.x"). On ESP32, build the full build with the "Minimal SPIFFS" partition scheme; Lite fits the
+default partition. Compiled for Arduino-ESP32 core 4.0.0 (ESP32), Arduino-Pico core 6.5.0 (Raspberry Pi Pico W, Pico 2
+W) and ESP8266 Arduino core 3.1.2 (NodeMCU, Wemos D1 mini). The protocol core passes its host tests, the ten checks of
+the conformance server and the reliability checks RC1-RC10 on the desktop, over WebSocket and MQTT, and the Lite build
+passes the ten checks and the compact checks C1-C11, except C8, which needs a journal. Not run on a board or against
+`router.agentruntime.io` with 0.5.0. On ESP32, 0.2.0 ran against production in Espressif QEMU (Arduino-ESP32 core
+3.3.12): it connected, a button event started a workflow, and the workflow's commands reached the board. Not yet run
+on physical hardware.
 
 Documentation: [Devices overview](https://docs.agentruntime.io/devices/overview),
 [Arduino library](https://docs.agentruntime.io/devices/arduino-library),
@@ -38,8 +35,8 @@ Documentation: [Devices overview](https://docs.agentruntime.io/devices/overview)
 1. Install the library: search for **AgentRuntimeEdge** in the Arduino Library Manager, which also installs its
    dependencies **ArduinoJson** 7 and **WebSockets** (Markus Sattler, 2.4 or newer). With arduino-cli:
    `arduino-cli lib install AgentRuntimeEdge`. In Wokwi, add `AgentRuntimeEdge` to `libraries.txt`. Without the Library
-   Manager, download `AgentRuntimeEdge-0.4.0.zip` from the
-   [GitHub release](https://github.com/agentruntime-io/edge-arduino/releases/tag/v0.4.0) and choose
+   Manager, download `AgentRuntimeEdge-0.5.0.zip` from the
+   [GitHub release](https://github.com/agentruntime-io/edge-arduino/releases/tag/v0.5.0) and choose
    **Sketch > Include Library > Add .ZIP Library**.
 2. In the AgentRuntime Console, open **Devices** and choose **Add endpoint**. Copy the firmware line it shows once,
    `#define EDGE_KEY "are_…"`.
@@ -216,13 +213,80 @@ full build allocates about 11 KB at run time on top of that, so Lite leaves more
 higher. Over the air, Lite's hello is 94 bytes (733 in JSON), a command 25 and its ack 12 (154 and 92), and an idle
 connection costs about 138 KB a day (the device pings after two minutes of silence).
 
+## Upgrading from 0.4.x
+
+0.5.0 gives the full build and the Lite build the same sketch API, so a sketch changes build by changing its
+`#include` line. That changes how handlers, events and state are written in the full build, and a few names in Lite.
+Nothing changes between the board and the platform: boards that run 0.4.0 keep working, and you can update them when it
+suits you.
+
+A command handler, before and after:
+
+```cpp
+// 0.4.x, full build
+relay->command("set_relay", schema, "undoable", [](JsonObject args, JsonObject result) {
+  if (jammed) {
+    result["error"] = "jammed";
+    return false;
+  }
+  relayOn = args["on"];
+  result["relay"] = relayOn;
+  return true;
+});
+```
+
+```cpp
+// 0.5.0, both builds
+relay->command("set_relay", schema, "undoable", [](const EdgeArgs& args, EdgeResult& result) {
+  if (jammed) {
+    result.fail("jammed");
+    return false;
+  }
+  relayOn = args.getBool("on");
+  result.set("relay", relayOn);
+  return true;
+});
+```
+
+An event and a state, before and after:
+
+```cpp
+// 0.4.x, full build
+JsonDocument p;
+p["count"] = ++presses;
+relay->emit("button_pressed", p);
+```
+
+```cpp
+// 0.5.0, both builds
+EdgeFields<32> p;                  // room for 32 bytes of values
+p.set("count", ++presses);
+relay->emit("button_pressed", p);  // relay->report(p) for a state
+```
+
+| 0.4.x | 0.5.0 |
+|---|---|
+| `onDesired([](JsonObject desired, JsonObject state) { … })` | `onDesired([](const EdgeArgs& desired, EdgeResult& state) { … })` |
+| `args["a"]["b"]`, `args["list"][0]` | `args.object("a").getInt("b")`, `args.array("list").getInt(0)` |
+| `emitJson()`, `reportJson()` | `emit()`, `report()` with `EdgeFields` |
+| `onInterrupted([](const EdgeInterrupted& c) { return EdgeVerdict::done("{…}"); })` | `onInterrupted([](const EdgeInterrupted& c, EdgeResult& result) { result.set(…); return EdgeVerdict::Done; })` |
+| `EdgeVerdict::failed("why")`, `EdgeVerdict::unknown()` | `result.fail("why")` and `EdgeVerdict::Failed`, `EdgeVerdict::Unknown` |
+| `emit()` before `begin()` was kept | it returns `not_accepted`; call `begin()` first |
+| Lite: `AgentRuntimeEdgeLite`, `EdgeLiteResource` | `AgentRuntimeEdge`, `EdgeResource` |
+| Lite: `onStatus([](EdgeLiteStatus s, uint8_t code) { … })` | `onStatus([](EdgeStatus s, const char* detail) { … })`, with `edgeStatusName(s)` |
+| Lite: `getRaw()`, `setRaw()` | `value()`, and `set()` with what it returns |
+| Lite: `#define EDGE_LITE_HEARTBEAT_S 60` | `edge.setHeartbeat(60)` |
+| Examples `LiteRelayButton`, `LiteDynamicRelay` | `ProfileRelayButton`, `RelayButton` |
+
+In the full build a profile with enum, object or array fields is refused with `profile_header_outdated`: the generated
+header does not carry what the full build needs for them yet. Use Lite for such a profile.
+
 ## Upgrading from 0.3.x
 
 0.4.0 and the platform release that ships with it change who keeps the connection alive: the board now sends a ping
 after `heartbeat_s` seconds without a frame from the platform (120 by default, from `welcome`) and reconnects if
 nothing arrives within another 30 seconds. The platform no longer pings, so a board on 0.3.0 or older drops the
-connection after 90 idle seconds and reconnects; its commands and events still work, but update it. Sketches compile
-unchanged. What else changed in the full build:
+connection after 90 idle seconds and reconnects; its commands and events still work, but update it. What else changed in the full build:
 
 - `edge.setHeartbeat(seconds)` asks the platform for another interval (it clamps it, 30 to 240 seconds by default).
 - `edge.useProfile(...)` announces a profile published in the Console instead of the capability document, with the
