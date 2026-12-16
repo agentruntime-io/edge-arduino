@@ -3,5 +3,5 @@
 #pragma once
 
 #ifndef EDGE_ARDUINO_VERSION
-#define EDGE_ARDUINO_VERSION "0.4.0"
+#define EDGE_ARDUINO_VERSION "0.5.0"
 #endif
