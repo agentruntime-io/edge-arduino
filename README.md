@@ -117,9 +117,15 @@ memory.
 If a sketch uses something Lite does not have, it stops compiling with Lite, and the error names the feature and says
 to include `AgentRuntimeEdge.h`. Include only one of the two headers; both in one sketch is an error.
 
-Two differences show only at run time. Lite refuses a `final` command with `journal_required` instead of running it,
-because it cannot remember it across a restart. And a Lite result has a fixed size (96 bytes, see "Lite sizes"): a
-larger one is answered `result_truncated`, without the values.
+Two differences show only at run time:
+
+- Lite refuses a `final` command with `journal_required` instead of running it, because it cannot remember it across a
+  restart.
+- Lite has a fixed amount of room for everything: 48 bytes for the values of an event or a state, 96 for a result, and
+  768 for the description of the whole device, unless you change the "Lite sizes" below. A larger event is refused
+  (`emit()` returns `rejected_size`), a larger state too (`report()` returns false), a larger result is answered
+  `result_truncated` without its values, and with a larger description the board reports `invalid_capabilities` and does
+  not connect.
 
 ### Handlers and values
 
