@@ -222,7 +222,7 @@ answer window, the result's room). If two files of one sketch set different size
 | Board | Full: flash / static RAM | Lite: flash / static RAM |
 |---|---|---|
 | ESP32 | 1,267,036 / 51,700 | 1,161,396 / 56,268 |
-| ESP32-C3 | 1,359,385 / 40,668 | 1,247,639 / 45,244 |
+| ESP32-C3 | 1,359,385 / 40,668 | 1,248,065 / 45,244 |
 | Raspberry Pi Pico W | 536,544 / 73,540 | 475,872 / 78,148 |
 | ESP8266 | 452,300 / 37,312 | 386,104 / 36,924 |
 
