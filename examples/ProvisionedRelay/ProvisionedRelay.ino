@@ -22,10 +22,14 @@ void setup() {
   Serial.begin(115200);
   pinMode(RELAY_PIN, OUTPUT);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.println("joining Wi-Fi " WIFI_SSID);
   while (WiFi.status() != WL_CONNECTED) delay(100);
+  Serial.println("Wi-Fi connected");
 
   edge.setFirmwareVersion("provisioned-relay-1.0");
-  edge.onStatus([](EdgeStatus s, const char* d) { Serial.printf("edge: %s %s\n", edgeStatusName(s), d); });
+  edge.onStatus([](EdgeStatus s, const char* d) {
+    Serial.printf("edge: %s %s (free memory %u)\n", edgeStatusName(s), d, (unsigned)ESP.getFreeHeap());
+  });
 #ifdef FACTORY_RESET_PIN
   pinMode(FACTORY_RESET_PIN, INPUT_PULLUP);
   if (digitalRead(FACTORY_RESET_PIN) == LOW) {

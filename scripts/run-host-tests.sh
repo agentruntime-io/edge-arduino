@@ -55,6 +55,18 @@ for build in full lite; do
   "$ROOT/build/test_api_$build$EXE"; echo
 done
 
+# Full and Lite by changing the #include only, with a generated profile header that has enum, object and array fields.
+for build in full lite; do
+  echo "-- profile with nested fields, $build build"
+  DEFS=""
+  [ "$build" = lite ] && DEFS="-DAPI_LITE"
+  "$CXX" $CXXFLAGS $DEFS -I "$ROOT/src" -I "$ROOT/test/host" -I "$ARDUINOJSON_DIR" \
+    "$ROOT/src/edge/EdgeClient.cpp" "$ROOT/src/edge/EdgeReliability.cpp" "$ROOT/src/edge/EdgeJsonValues.cpp" \
+    "$ROOT/test/host/wire_json.cpp" "$ROOT/test/host/swap_platform.cpp" "$ROOT/test/host/test_profile_swap.cpp" \
+    -o "$ROOT/build/test_profile_swap_$build$EXE"
+  "$ROOT/build/test_profile_swap_$build$EXE"; echo
+done
+
 # The Lite build (compact codec, profiles, typed values) without ArduinoJson on the include path: it must compile
 # and pass with no JSON library at all. The vectors are the relay's (agentruntime-mcp-go relay/edgecodec testdata).
 echo "-- lite (compact protocol, no ArduinoJson)"

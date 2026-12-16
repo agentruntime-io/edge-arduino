@@ -36,7 +36,7 @@ static const EdgeFieldSpec kR1C1Fields[] = {
     {14, EdgeT_F64, 0, 0, "f64"},
     {15, EdgeT_Str, 0, 64, "s"},
     {16, EdgeT_Bytes, 0, 32, "by"},
-    {17, EdgeT_Enum, 0, 0, "e"},
+    {17, EdgeT_Enum, 0, 3, "e"},
     {18, EdgeT_Array, 0, 0, "arr"},
     {19, EdgeT_Object, 0, 0, "obj"},
     {20, EdgeT_Any, 0, 0, "any"},

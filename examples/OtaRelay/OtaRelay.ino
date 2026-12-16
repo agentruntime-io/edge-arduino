@@ -36,11 +36,15 @@ void setup() {
   Serial.begin(115200);
   pinMode(RELAY_PIN, OUTPUT);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.println("joining Wi-Fi " WIFI_SSID);
   while (WiFi.status() != WL_CONNECTED) delay(100);
+  Serial.println("Wi-Fi connected");
 
   edge.setFirmwareVersion(FIRMWARE_VERSION);
   edge.setLogger([](const char* line) { Serial.printf("edge: %s\n", line); });
-  edge.onStatus([](EdgeStatus s, const char* d) { Serial.printf("edge: %s %s\n", edgeStatusName(s), d); });
+  edge.onStatus([](EdgeStatus s, const char* d) {
+    Serial.printf("edge: %s %s (free memory %u)\n", edgeStatusName(s), d, (unsigned)ESP.getFreeHeap());
+  });
 #ifdef EDGE_TEST_SERVER
   edge.transport().useTls(false);  // also used for the download
 #endif
